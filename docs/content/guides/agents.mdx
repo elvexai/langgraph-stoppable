@@ -1,0 +1,77 @@
+---
+title: Middleware and deepagents
+---
+
+<Api name="StoppableMiddleware" /> makes the model and the tools of an agent stoppable, and repairs the conversation if an earlier run broke off. Where you put it matters.
+
+## Put it last
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langgraph_stoppable.middleware import StoppableMiddleware
+
+middleware = [RedactNames(), LogTools(), StoppableMiddleware(saver)]  # the first two are your own
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { stoppableMiddleware } from "langgraph-stoppable/middleware";
+
+const middleware = [redactNames, logTools, stoppableMiddleware({ checkpointer })]; // the first two are your own
+```
+
+</TabItem>
+</Tabs>
+
+A stop cuts off the model or tool **and everything that comes after <Api name="StoppableMiddleware" /> in the list**. What comes before it still gets its turn. If it isn't last, these go wrong after a stop:
+
+| Middleware after it | What goes wrong |
+|---|---|
+| Cleans the reply around the model call, such as removing personal data | **The cut-off text is saved uncleaned** |
+| Logs or cleans up around a tool call | It never gets to its end |
+| Asks for approval | It can ask about something that was stopped |
+
+Retries work in either place. The package can't check the order for you.
+
+Middleware that cleans text only after the model, in <Py>`after_model`</Py><Ts>`afterModel`</Ts>, works too, wherever it is. But a cut-off text can end in the middle of something, such as a card number, and then a pattern for the whole number doesn't find it.
+
+## Pass the checkpointer
+
+It has to be the same one as the agent's, for one case: some tools had finished, another one was waiting for a [human-in-the-loop](human-in-the-loop.mdx) decision, and the user wrote a new message instead. LangGraph has saved the finished results, but drops them. With the checkpointer, <Api name="StoppableMiddleware" /> gets them back.
+
+## deepagents
+
+Use <Api name="deepagents_middleware" />. If you have other middleware, put this at the end of the list:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from deepagents import create_deep_agent
+from langgraph_stoppable.middleware import deepagents_middleware
+
+agent = create_deep_agent(model, middleware=deepagents_middleware(saver), checkpointer=saver)
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { createDeepAgent } from "deepagents";
+import { deepagentsMiddleware } from "langgraph-stoppable/middleware";
+
+const agent = createDeepAgent({ model, middleware: deepagentsMiddleware({ checkpointer }), checkpointer });
+```
+
+</TabItem>
+</Tabs>
+
+<Api name="create_deep_agent" /> has a repair of its own that runs first. It tells the model that a tool didn't complete, even if it did. This replaces it.
+
+[Subagents](subagents.mdx) usually need no middleware of their own.
+
+deepagents always puts some of its own middleware after yours: prompt caching, and approvals if you use <Py>`interrupt_on`</Py><Ts>`interruptOn`</Ts>. So now and then, an interrupt for an approval comes just as the user stops. [It stays open](human-in-the-loop.mdx#stops-and-interrupts) until the user decides or the user writes something else.

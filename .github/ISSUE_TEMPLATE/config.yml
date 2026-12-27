@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/elvexai/langgraph-stoppable/security/advisories/new
+    about: Please report security problems here, and not in an issue.

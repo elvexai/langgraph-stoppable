@@ -1,0 +1,67 @@
+{
+  "name": "langgraph-stoppable",
+  "version": "0.1.0-alpha.1",
+  "description": "Stop a LangGraph.js run at any moment, keep what it had done, and send the next message.",
+  "keywords": [
+    "langgraph",
+    "langchain",
+    "agents",
+    "abort",
+    "human-in-the-loop"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/elvexai/langgraph-stoppable.git",
+    "directory": "js"
+  },
+  "homepage": "https://github.com/elvexai/langgraph-stoppable#readme",
+  "bugs": "https://github.com/elvexai/langgraph-stoppable/issues",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./middleware": {
+      "types": "./dist/middleware.d.ts",
+      "default": "./dist/middleware.js"
+    }
+  },
+  "scripts": {
+    "build": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "typecheck": "tsc",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "vitest run",
+    "test:integration": "node --env-file-if-exists=../.env node_modules/vitest/vitest.mjs run --mode integration test/integration.test.ts",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "@langchain/core": "^1.3.7",
+    "@langchain/langgraph": "^1.7.0",
+    "langchain": "^1.6.4"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.10",
+    "@langchain/anthropic": "1.6.9",
+    "@langchain/core": "1.5.4",
+    "@langchain/google": "0.2.20",
+    "@langchain/langgraph": "1.8.0",
+    "@langchain/langgraph-checkpoint-postgres": "1.2.0",
+    "@langchain/openai": "1.8.8",
+    "@types/node": "24.19.4",
+    "deepagents": "1.17.3",
+    "langchain": "1.6.11",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2",
+    "zod": "4.6.7"
+  }
+}

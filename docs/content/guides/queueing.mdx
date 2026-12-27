@@ -1,0 +1,17 @@
+---
+title: Message queueing
+---
+
+A thread can only have one run at a time. So if people send messages while the agent works, keep those in a list, and send the next one when the stream ends.
+
+To send a message **now**, put it first in the list and stop the run. The agent knows how far it got, and reads the new message next.
+
+<Example python="queueing.py" typescript="queueing.ts" name="queue" />
+
+Each message should have an id, such as a UUID, because it's also the id of the run.
+
+Three things to keep in mind:
+
+- **Start only one loop for each thread.** Two loops would start two runs at once, [which LangGraph can't handle](production.mdx#one-run-at-a-time). With more than one server, keep the queue in your database, and use a lock.
+- **End the loop if the user stops the run** without sending anything, as <Py>`stop_all`</Py><Ts>`stopAll`</Ts> does. Otherwise the loop sends the next message, and the agent starts again just after the user stopped it.
+- **End the loop while a tool waits for a [human-in-the-loop](human-in-the-loop.mdx) decision.** The next message would close the question, and the user could no longer approve it. Start the loop again after the decision.

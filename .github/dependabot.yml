@@ -1,0 +1,15 @@
+# Actions are pinned to a commit, so somebody has to bring them up to date
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: monthly }
+    groups: { all: { patterns: ["*"] } }
+  - package-ecosystem: uv
+    directory: /
+    schedule: { interval: monthly }
+    groups: { all: { patterns: ["*"] } }
+  - package-ecosystem: npm
+    directories: [/js, /docs]
+    schedule: { interval: monthly }
+    groups: { all: { patterns: ["*"] } }

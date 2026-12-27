@@ -1,0 +1,60 @@
+---
+title: Getting started
+---
+
+## Install
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```bash
+pip install langgraph-stoppable
+```
+
+It needs Python 3.11 and LangGraph 1.2.20 or newer.
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```bash
+npm install langgraph-stoppable@next
+```
+
+There are only pre-releases so far, so `@next` gets you the newest. It needs Node 20.3 and LangGraph.js 1.7 or newer.
+
+</TabItem>
+</Tabs>
+
+:::note
+
+This package is for graphs that run in your own process. It doesn't support `RemoteGraph`, or graphs that you deploy to LangSmith (formerly LangGraph Platform). Those have a cancel of their own, `client.runs.cancel`.
+
+:::
+
+## Stop an agent and send the next message
+
+This program stops the agent in the middle of a story, and then sends the next message:
+
+<Example python="getting_started.py" typescript="getting-started.ts" name="all" />
+
+:::warning[Two rules for the middleware]
+
+- **<Api name="StoppableMiddleware" /> has to be last in the list.** Otherwise, middleware that removes personal data, for example, never sees a text that was cut off. [Put it last](guides/agents.mdx#put-it-last) has the details.
+- **It needs the same checkpointer as the agent.**
+
+:::
+
+If you built your graph with <Api name="StateGraph" />, use [these functions](guides/custom-graphs.mdx) instead of the middleware.
+
+## Add it to an app that you already have
+
+Add the middleware, and pass a new <Api name="Stop" /> as `control` to each run. There's nothing to migrate, and your old threads work as before.
+
+It also repairs old threads that no longer work because a run was cancelled in the middle of a tool call. The next message gives the open tool calls a result, so the provider accepts the conversation again.
+
+## Next
+
+- [How it works](how-it-works.mdx): what happens at a stop
+- [Stopping](guides/stopping.mdx): run ids, what tools should do, and how to show a stop
+- [Message queueing](guides/queueing.mdx): let people write while the agent works
+- [Running in production](guides/production.mdx): a web server, one run at a time, and crashes

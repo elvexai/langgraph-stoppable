@@ -1,0 +1,74 @@
+---
+title: Running in production
+---
+
+## A web server
+
+This is the whole path of a message: one endpoint starts a run and streams the reply, and another one stops it.
+
+<Example python="web.py" typescript="web.ts" name="web" />
+
+<Py>It uses [FastAPI](https://fastapi.tiangolo.com).</Py><Ts>The functions take and return the web's standard `Request` and `Response`, so you can call them from the routes of most frameworks.</Ts> The page sends its <Py>`run_id`</Py><Ts>`runId`</Ts> with the message, so it can stop the run right away. Before you use this, check that the user may write in this thread. If your tools ask for approval, look for [open interrupts](human-in-the-loop.mdx#in-a-web-app) when the reply has ended.
+
+### When people close the page
+
+That isn't a stop. Many web frameworks cancel the request then, and if the graph runs inside the request, it's cut off in the middle of whatever it was doing. In the example, the graph runs <Py>in a task of its own</Py><Ts>on its own</Ts>, and the request only reads from it. So the run continues, and the reply is there when the user comes back. If you'd rather end it, call <Api name="astop" />.
+
+## One run at a time
+
+Wait until a run has ended before you start the next one in the same thread. LangGraph doesn't check this, and two runs at once can lose messages, with or without this package.
+
+If you start one anyway, it waits a moment for the other one to end. If that keeps working, the new one ends with <Api name="ThreadBusy" /> after about 2 seconds, before its first model or tool call.
+
+:::warning
+
+This catches mistakes, but **it isn't a lock**. Two runs that start within the same few milliseconds can miss each other. If that can happen in your app, use a lock for each thread, for example in Redis or Postgres.
+
+:::
+
+### When you replace a server
+
+If a server hangs, or you think it died, its last save can still reach the database after the next run has started, and end up in the middle of the new turn. This is rare, but it can break the thread. So make sure that the old process has really ended, and wait a few seconds before you start the next run in its threads.
+
+## After a crash
+
+If a server dies, the graph can continue where it left off. Use <Api name="carry_on" /> for the input, instead of <Py>`None`</Py><Ts>`null`</Ts>:
+
+<Example python="approvals.py" typescript="approvals.ts" name="carry_on" />
+
+Without it, LangGraph can ask for an approval again that the user has already given. And if the user had stopped the run, it would continue anyway. With it, the run only saves that it was stopped, and ends.
+
+The new run first waits up to 6 seconds, to be sure that the old one is really dead. If it isn't, you get <Api name="ThreadBusy" />.
+
+Hold the thread's lock around all of this too. A human-in-the-loop decision whose tool is still working looks just like one that got lost, so without the lock the tool could run twice.
+
+Check `state.tasks` as here, and not `state.next`. When every task of a step had finished, but the step hadn't, `next` is empty though the run isn't done.
+
+Tools that were working when the server died run again from their start. That's how LangGraph works. If a tool changes something, make sure that it can run twice. To not run them again, send a new message instead.
+
+Two things are lost in a crash: text that was on the screen and not saved yet, and what a subgraph did in that turn.
+
+<Py>Don't use `durability="exit"` with deepagents in a sync graph. When a run fails, LangGraph can lose results of tools that had finished, also without this package. This is rare.</Py>
+
+## When you shut down a server
+
+Before a deploy, you usually don't want to cut anything off. The model or tool that works should finish, and another server should do the rest. LangGraph can do that with <Py>`request_drain()`</Py><Ts>`requestDrain()`</Ts>, and <Api name="Stop" /> has it too, because it's also a <Api name="RunControl" />:
+
+| | `stop()` | <Py>`request_drain()`</Py><Ts>`requestDrain()`</Ts> |
+|---|---|---|
+| For | A user who wants the agent to stop | A server that shuts down |
+| The model or tool that works | Is cut off | Finishes |
+| The run | Is over | Continues later |
+| The stream | Ends normally | Raises LangGraph's `GraphDrained`, unless that was the last step |
+
+Keep the <Api name="Stop" /> of each run, and drain them all when the server is told to end:
+
+<Example python="shutdown.py" typescript="shutdown.ts" name="shutdown" />
+
+To continue on the other server, use the function from [After a crash](#after-a-crash). It gives the run a new <Api name="Stop" />, and it also works if the user had stopped the run just before the shutdown: then the work doesn't continue.
+
+A step can take longer than your platform waits before it ends the process. What was running is then cut off, as in a crash, and <Py>`continue_later`</Py><Ts>`continueLater`</Ts> isn't called. So also look for runs that nobody continued.
+
+## Logging
+
+By default, you only see warnings, such as when a tool didn't end after a stop, or when the checkpointer can't be reached. [Logging](logging.mdx) shows how to see each stop as well, and how to send everything to your own logger.
