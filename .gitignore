@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.egg-info/
+.venv*/
+.*_cache/
+.hypothesis/
+.coverage*
+htmlcov/
+
+# TypeScript
+node_modules/
+*.tgz
+*.tsbuildinfo
+npm-debug.log*
+
+# Both
+dist/
+build/
+coverage/
+coverage.xml
+junit.xml
+.vitest/
+
+# Secrets and computers
+.env*
+!.env.sample
+.DS_Store
+.idea/
+.vscode/
+.claude/settings.local.json
+*.swp
+
+# Prototypes and old plans
+/probes/

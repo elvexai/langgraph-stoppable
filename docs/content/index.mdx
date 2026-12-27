@@ -1,0 +1,117 @@
+---
+title: langgraph-stoppable
+slug: /
+---
+
+`langgraph-stoppable` stops a LangGraph run at any moment, even while the model is writing or a tool is working. What was done so far is kept, the model knows what was cut off, and you can send the next message as soon as the stream has ended.
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+import uuid
+
+from langchain.agents import create_agent
+from langgraph_stoppable import Stop, astop
+from langgraph_stoppable.middleware import StoppableMiddleware
+
+agent = create_agent(
+    model,
+    middleware=[StoppableMiddleware(saver)],  # always last in the list
+    checkpointer=saver,
+)
+
+# Give each run a Stop, with an id that you make up
+run_id = str(uuid.uuid4())
+async for token, _ in agent.astream(
+    {"messages": [("user", "Tell me a long story.")]},
+    config,
+    control=Stop(run_id=run_id),
+    stream_mode="messages",
+):
+    print(token.text, end="")
+
+# Meanwhile, stop it from anywhere, even from another server or before it has begun
+await astop(agent, config, run_id=run_id)
+
+# The stream ends by itself. Then send the next message. The agent knows how far it got
+async for token, _ in agent.astream(
+    {"messages": [("user", "Give it a happy ending.")]},
+    config,
+    control=Stop(run_id=str(uuid.uuid4())),
+    stream_mode="messages",
+):
+    print(token.text, end="")
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { createAgent } from "langchain";
+import { Stop, stop } from "langgraph-stoppable";
+import { stoppableMiddleware } from "langgraph-stoppable/middleware";
+
+const agent = createAgent({
+  model,
+  middleware: [stoppableMiddleware({ checkpointer })], // always last in the list
+  checkpointer,
+});
+
+// Give each run a Stop, with an id that you make up
+const runId = crypto.randomUUID();
+const options = { ...config, control: new Stop({ runId }), streamMode: "messages" as const };
+const story = await agent.stream({ messages: [{ role: "user", content: "Tell me a long story." }] }, options);
+for await (const [token] of story) process.stdout.write(token.text);
+
+// Meanwhile, stop it from anywhere, even from another server or before it has begun
+await stop(agent, config, { runId });
+
+// The stream ends by itself. Then send the next message. The agent knows how far it got
+const next = { ...options, control: new Stop({ runId: crypto.randomUUID() }) };
+const ending = await agent.stream({ messages: [{ role: "user", content: "Give it a happy ending." }] }, next);
+for await (const [token] of ending) process.stdout.write(token.text);
+```
+
+</TabItem>
+</Tabs>
+
+[Getting started](getting-started.mdx) has a whole program that you can copy and run.
+
+## Why not just cancel?
+
+Cancelling a LangGraph stream is easy. Continuing the conversation afterwards is the hard part. If you cancel a run and just send the next message:
+
+- A tool call can be left without a result. Every provider then refuses the conversation.
+- The words people saw on the screen were never saved, so the model doesn't know that it said them.
+- If two of three parallel tools had finished, LangGraph throws their results away.
+- A tool did change something, and the model isn't told. So it does it again.
+
+With this package, a stop ends the model or the tools **from inside**. The graph then finishes normally and saves its own state, so there is nothing to clean up afterwards. [How it works](how-it-works.mdx) explains the idea.
+
+<Ts>
+
+:::warning
+
+Don't pass LangGraph an `AbortSignal` to stop a run. That cancels it, with the problems above. With `durability: "exit"`, LangGraph.js also reports the end before it has saved the run. If you send the next message right away, the whole turn can be missing.
+
+:::
+
+</Ts>
+
+## What the model reads after a stop
+
+| | In the conversation |
+|---|---|
+| A reply that was cut off | The text so far, [if you stream messages](guides/stopping.mdx#streaming-modes). Half a thought or half a tool call is dropped |
+| A tool that had finished | Its real result |
+| A tool that was working | "Stopped before it finished. It may or may not have taken effect." |
+| A tool that hadn't started | "Not run: stopped before this call started." |
+| A tool that had just asked the user something, when the stop came | "Not finished: it was waiting for the user's approval, and the conversation went on without it." |
+| At the end | "[The user stopped you here.]", as a user message |
+
+## Next
+
+- [Getting started](getting-started.mdx): install the package, and stop an agent
+- [How it works](how-it-works.mdx): what happens at a stop, and how it gets from one server to another
+- [Limitations](limitations.mdx): what isn't supported, and what to know before you ship

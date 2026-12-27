@@ -1,0 +1,73 @@
+---
+title: Subagents
+---
+
+A subagent is an agent that your agent starts from a tool. A stop ends it together with the main agent.
+
+Add the middleware to the main agent. A subagent needs a <Api name="StoppableMiddleware" /> of its own only <Py>in two cases: [it has a memory](#a-subagent-with-a-memory), or [you call it from a sync tool](#the-main-agent-doesnt-know-what-a-stopped-subagent-did) and want what it did so far</Py><Ts>if [it has a memory](#a-subagent-with-a-memory)</Ts>.
+
+## With deepagents
+
+deepagents starts subagents with a tool of its own, called `task`. Here, <Py>`small_model`</Py><Ts>`smallModel`</Ts> is a cheaper model for the subagent:
+
+<Example python="subagents.py" typescript="subagents.ts" name="deepagents" />
+
+## With your own tool
+
+You can also <Py>[call an agent from a tool](https://docs.langchain.com/oss/python/langchain/multi-agent/subagents)</Py><Ts>[call an agent from a tool](https://docs.langchain.com/oss/javascript/langchain/multi-agent/subagents)</Ts> that you write:
+
+<Example python="subagents.py" typescript="subagents.ts" name="tool" />
+
+## What just works
+
+- **One stop ends everything.** It ends the main agent, all subagents that work at that moment, and their model calls and tools.
+- **Finished subagents keep their answer.** If two work in parallel and one is done, the main agent keeps that answer. For the other one, it reads that it may or may not have taken effect.
+- **A tool in a subagent can ask the user.** The question shows up in <Api name="open_interrupts" /> of the main agent, and you [resume](human-in-the-loop.mdx) the main agent as usual.
+- **The next message.** You send it as after any other stop.
+
+## Things to watch out for
+
+### The main agent doesn't know what a stopped subagent did
+
+It only gets a subagent's final answer. If the subagent sent two emails and was stopped while writing the third, the main agent only reads that the whole task may or may not have taken effect. That's true even if people saw the subagent's text on the screen.
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+With your own tool, you can return what there is so far. The main agent then reads that instead:
+
+<Example python="subagents.py" name="partial" />
+
+A sync tool can't be cancelled. Give the subagent `StoppableMiddleware()` instead. Its `invoke` then returns normally after a stop, with everything it did so far in its messages:
+
+<Example python="subagents.py" name="partial_sync" />
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+LangChain.js [drops what a tool returns after a stop](stopping.mdx#asynchronous), so you can't return the text so far. If the main agent has to know about each step, let the subagent's tools write it down where the main agent can look it up, such as in your database.
+
+</TabItem>
+</Tabs>
+
+### Files that a stopped subagent wrote can be gone
+
+By default, deepagents keeps files in the state of the agent, and a subagent hands its files over when it ends. If it's stopped before that, they are lost. To keep them, use a <Py>[backend](https://docs.langchain.com/oss/python/deepagents/backends)</Py><Ts>[backend](https://docs.langchain.com/oss/javascript/deepagents/backends)</Ts> that saves them somewhere else, such as on disk or in a store.
+
+### Don't give a subagent a `Stop` of its own
+
+It uses the main agent's <Api name="Stop" /> automatically. With `control` in the subagent's call as well, a subagent that has our middleware fails with <Api name="ThreadBusy" />, because it looks like a second run in the same thread.
+
+### A subagent with a memory
+
+Normally, a subagent starts from nothing each time. With <Py>`checkpointer=True`</Py><Ts>`checkpointer: true`</Ts>, it remembers its earlier calls in the thread. A stop can then leave a tool call without a result in **its** conversation, and most providers refuse that the next time. So add <Api name="StoppableMiddleware" /> to the subagent. It needs no checkpointer here:
+
+<Example python="subagents.py" typescript="subagents.ts" name="memory" />
+
+### Your tool starts over when the user has decided
+
+This is how LangGraph works. If a tool inside the subagent asks the user, your own tool around it runs again from its first line after the decision. The subagent itself continues where it was. So don't do anything before you call the subagent that must not happen twice.
+
+### Subagents on another server keep working
+
+deepagents also has <Py>[async subagents](https://docs.langchain.com/oss/python/deepagents/async-subagents)</Py><Ts>[async subagents](https://docs.langchain.com/oss/javascript/deepagents/async-subagents)</Ts>, which work in the background on a server of their own. They are meant to outlive the run, so a stop doesn't reach them. The agent can end them with its `cancel_async_task` tool.

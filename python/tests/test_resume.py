@@ -1,0 +1,403 @@
+"""Resuming after an interrupt, one situation at a time."""
+
+import asyncio
+import uuid
+from typing import Annotated, TypedDict
+
+import pytest
+from langchain.agents import create_agent
+from langchain_core.messages import HumanMessage
+from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.graph import END, START, MessagesState, StateGraph, add_messages
+from langgraph.prebuilt import ToolNode
+from langgraph.types import Command, Send, interrupt
+
+from fakes import Scripted, ai, tc
+from helpers import CONFIG
+from langgraph_stoppable import (
+    NotWaiting,
+    SharedTask,
+    Stop,
+    StopNotices,
+    acarry_on,
+    aopen_interrupts,
+    areply,
+    aresume,
+    atool_call,
+)
+from langgraph_stoppable.middleware import StoppableMiddleware
+from savers import POSTGRES, database
+from world import own_graph
+
+
+class Crash(BaseException):
+    pass
+
+
+class Mortal(InMemorySaver):
+    """A dead worker saves nothing more. LangGraph would still save the decision if a tool only failed."""
+
+    dead = False
+
+    async def aput_writes(self, *args, **kwargs):
+        if not self.dead:
+            await super().aput_writes(*args, **kwargs)
+
+
+def bank(paid, saver, *names, make=None, crash=()):
+    @tool
+    async def pay(n: str) -> str:
+        "p"
+        if interrupt(f"pay {n}?") != "yes":
+            return f"refused {n}"
+        if n in crash:
+            crash.remove(n)
+            saver.dead = True
+            raise Crash
+        if n == "two interrupts" and interrupt("really?") != "yes":
+            return "refused after all"
+        paid.append(n)
+        return f"paid {n}"
+
+    model = Scripted(turns=[ai("look", *[tc("pay", n=n) for n in names]), ai("fine")], seen=[])
+    if make:
+        return make(model, [pay], saver)
+    return create_agent(model, [pay], middleware=[StoppableMiddleware(saver)], checkpointer=saver)
+
+
+async def ask(graph):
+    await graph.ainvoke({"messages": [HumanMessage("hi")]}, CONFIG, control=Stop())
+    return {q.value: q.id for q in await aopen_interrupts(graph, CONFIG)}
+
+
+async def go(graph, command):
+    await graph.ainvoke(command, CONFIG, control=Stop())
+
+
+async def test_one_by_one():
+    paid = []
+    graph = bank(paid, InMemorySaver(), "a", "b", "c")
+    ids = await ask(graph)
+    await go(graph, await aresume(graph, {ids["pay b?"]: "yes"}, CONFIG))
+    assert paid == ["b"]
+    assert {q.value for q in await aopen_interrupts(graph, CONFIG)} == {"pay a?", "pay c?"}
+    await go(graph, await aresume(graph, {ids["pay a?"]: "no", ids["pay c?"]: "yes"}, CONFIG))
+    assert paid == ["b", "c"] and not await aopen_interrupts(graph, CONFIG)
+
+
+async def test_old_and_double_decisions():
+    paid = []
+    graph = bank(paid, InMemorySaver(), "a", "b")
+    ids = await ask(graph)
+    command = await aresume(graph, {ids["pay a?"]: "yes"}, CONFIG)
+    with pytest.raises(NotWaiting) as error:  # a double click, before the graph even runs
+        await aresume(graph, {ids["pay a?"]: "yes"}, CONFIG)
+    assert error.value.ids == {ids["pay a?"]}
+    await go(graph, command)
+    for wrong in ({ids["pay a?"]: "yes"}, {"made up": "yes"}, {}):
+        with pytest.raises(NotWaiting):
+            await aresume(graph, wrong, CONFIG)
+    await graph.ainvoke({"messages": [HumanMessage("never mind")]}, CONFIG, control=Stop())
+    with pytest.raises(NotWaiting):
+        await aresume(graph, {ids["pay b?"]: "yes"}, CONFIG)
+    results = [m.text for m in (await graph.aget_state(CONFIG)).values["messages"] if m.type == "tool"]
+    assert paid == ["a"] and results == ["paid a", StopNotices().unfinished]
+
+
+async def test_refuses_a_shared_task():
+    def make(model, tools, saver):
+        return own_graph("own toolnode", model, tools, saver, 5)
+
+    paid = []
+    graph = bank(paid, InMemorySaver(), "a", "b", make=make)
+    ids = await ask(graph)
+    [id] = ids.values()
+    with pytest.raises(SharedTask):
+        await aresume(graph, {id: "yes"}, CONFIG)
+    assert await aopen_interrupts(graph, CONFIG), "a refused `resume` must not count"
+    await aresume(graph, {id: "yes"}, CONFIG, allow_shared_task=True)
+    alone = bank(paid, InMemorySaver(), "a", make=make)
+    await go(alone, await aresume(alone, dict.fromkeys((await ask(alone)).values(), "yes"), CONFIG))
+    assert paid == ["a"]
+
+
+async def test_one_task_per_call_is_fine():
+    paid = []
+    graph = bank(paid, InMemorySaver(), "a", "b", make=lambda m, t, s: own_graph("own subgraph", m, t, s, 5))
+    ids = await ask(graph)
+    await go(graph, await aresume(graph, {ids["pay b?"]: "yes"}, CONFIG))
+    assert paid == ["b"]
+
+
+async def test_a_crash_after_the_decision():
+    paid, saver = [], Mortal()
+    graph = bank(paid, saver, "a", crash=["a"])
+    [id] = (await ask(graph)).values()
+    with pytest.raises(Crash):
+        await go(graph, await aresume(graph, {id: "yes"}, CONFIG))
+    saver.dead = False
+    assert (await graph.aget_state(CONFIG)).interrupts, "LangGraph itself asks again. If not, we may not be needed"
+    assert not await aopen_interrupts(graph, CONFIG), "it was resumed already"
+    with pytest.raises(NotWaiting):
+        await aresume(graph, {id: "no"}, CONFIG)
+    await go(graph, await acarry_on(graph, CONFIG))
+    assert paid == ["a"]
+
+
+class LateSaver(InMemorySaver):
+    """The last save of a dead worker lands while the next one is already looking."""
+
+    held = None
+    reads = 0
+
+    async def aput_writes(self, config, writes, task_id, task_path=""):
+        if any(channel == "__resume__" for channel, _ in writes):
+            self.held, self.reads = (config, writes, task_id, task_path), 0
+        else:
+            await super().aput_writes(config, writes, task_id, task_path)
+
+    async def aget_tuple(self, config):
+        found = await super().aget_tuple(config)
+        self.reads += 1
+        if self.held and self.reads == 2:
+            await super().aput_writes(*self.held)
+        return found
+
+
+async def test_a_yes_never_counts_for_the_next_interrupt():
+    paid, saver = [], LateSaver()
+    graph = bank(paid, saver, "two interrupts")
+    [id] = (await ask(graph)).values()
+    await go(graph, await aresume(graph, {id: "yes"}, CONFIG))
+    assert saver.held, "LangGraph saves the first decision together with the second interrupt"
+    saver.reads = 0
+    command = await acarry_on(graph, CONFIG)
+    assert saver.reads >= 2
+    await go(graph, command)
+    assert paid == [] and [q.value for q in await aopen_interrupts(graph, CONFIG)] == ["really?"]
+
+
+async def test_a_lost_decision_beside_an_open_interrupt():
+    paid, saver = [], Mortal()
+    graph = bank(paid, saver, "a", "b", crash=["a"])
+    ids = await ask(graph)
+    with pytest.raises(Crash):
+        await go(graph, await aresume(graph, {ids["pay a?"]: "yes"}, CONFIG))
+    saver.dead = False
+    assert [q.value for q in await aopen_interrupts(graph, CONFIG)] == ["pay b?"]
+    await go(graph, await acarry_on(graph, CONFIG))
+    assert paid == ["a"] and [q.value for q in await aopen_interrupts(graph, CONFIG)] == ["pay b?"]
+    await go(graph, await aresume(graph, {ids["pay b?"]: "no"}, CONFIG))
+    assert paid == ["a"] and not await aopen_interrupts(graph, CONFIG)
+
+
+@pytest.mark.parametrize("lost", [True, False])
+async def test_a_stop_while_a_resumed_interrupt_is_asked_again(lost):
+    """The tool may have paid before the crash, so "it was waiting for approval" would be wrong."""
+    paid, saver, stop = [], Mortal(), Stop()
+
+    @tool
+    async def pay(n: str) -> str:
+        "p"
+        if n == "b" and paid:
+            await asyncio.sleep(0.02)  # until "a" has asked again, and "c" too
+            stop.stop()
+            await asyncio.sleep(5)
+        if interrupt(f"pay {n}?") != "yes":
+            return "refused"
+        paid.append(n)
+        saver.dead = True
+        raise Crash
+
+    def make(model, _, saver):
+        return create_agent(model, [pay], middleware=[StoppableMiddleware(saver)], checkpointer=saver)
+
+    graph = bank(paid, saver, "a", "b", *([] if lost else ["c"]), make=make)
+    ids = await ask(graph)
+    with pytest.raises(Crash):
+        await go(graph, await aresume(graph, {ids["pay a?"]: "yes"}, CONFIG))
+    saver.dead = False
+    await graph.ainvoke(await aresume(graph, {ids["pay b?"]: "yes"}, CONFIG), CONFIG, control=stop)
+    results = [m.text for m in (await graph.aget_state(CONFIG)).values["messages"] if m.type == "tool"]
+    texts = StopNotices()
+    assert paid == ["a"] and results == [texts.unfinished, texts.unfinished, *([] if lost else [texts.waiting])]
+
+
+async def test_a_decision_never_runs_the_tool_of_another_one():
+    """The first may still be running. `resume` can't tell that from a crash."""
+    graph = bank([], InMemorySaver(), "a", "b")
+    ids = await ask(graph)
+    await aresume(graph, {ids["pay a?"]: "yes"}, CONFIG)
+    command = await aresume(graph, {ids["pay b?"]: "yes"}, CONFIG)
+    assert command.resume == {ids["pay b?"]: "yes"}
+
+
+class Slow(InMemorySaver):
+    """Like a database: others get a turn while it works."""
+
+    async def aget_tuple(self, config):
+        await asyncio.sleep(0.005)
+        return await super().aget_tuple(config)
+
+
+async def savers(name, path):
+    if name == "memory":
+        yield Slow(), None
+    elif name == "sqlite":
+        async with (
+            AsyncSqliteSaver.from_conn_string(str(path / "db")) as one,
+            AsyncSqliteSaver.from_conn_string(str(path / "db")) as two,
+        ):
+            yield one, two
+    else:
+        async with (
+            AsyncPostgresSaver.from_conn_string(database("postgres")) as one,
+            AsyncPostgresSaver.from_conn_string(database("postgres")) as two,
+        ):
+            yield one, two
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite", *(["postgres"] if POSTGRES else [])])
+async def test_clicks_at_the_same_moment(kind, tmp_path):
+    """Only one counts. The other would resume the next interrupt of the tool, which nobody has seen."""
+    async for saver, other in savers(kind, tmp_path):
+        for _ in range(10):
+            config = {"configurable": {"thread_id": uuid.uuid4().hex}}
+            paid = []
+            one = bank(paid, saver, "two interrupts", "b")
+            two = one if kind == "memory" else bank(paid, other, "two interrupts", "b")
+            await one.ainvoke({"messages": [HumanMessage("hi")]}, config, control=Stop())
+            all_ = {q.id: "yes" for q in await aopen_interrupts(one, config)}
+            first = {q.id: "yes" for q in await aopen_interrupts(one, config) if "two" in q.value}
+            clicks = [aresume(g, a, config) for g, a in ((one, all_), (two, all_), (one, first), (two, first))]
+            results = await asyncio.gather(*clicks, return_exceptions=True)
+            asked = [r.resume for r in results if isinstance(r, Command)]
+            assert all(isinstance(r, Command | NotWaiting) for r in results), results
+            assert sum(next(iter(first)) in a for a in asked) == 1
+            for resume in asked:
+                await one.ainvoke(Command(resume=resume), config, control=Stop())
+            assert "two interrupts" not in paid
+            assert "really?" in [q.value for q in await aopen_interrupts(one, config)]
+
+
+def called_in_a_node(make):
+    """`resume` can't look into the inner graph here. The docs say what makes it safe."""
+
+    def outer(model, tools, saver):
+        inner = make(model, tools)
+
+        async def call(state):
+            return await inner.ainvoke(state)
+
+        graph = StateGraph(MessagesState)
+        graph.add_node("call", call)
+        graph.add_edge(START, "call")
+        return graph.compile(checkpointer=saver)
+
+    return outer
+
+
+@pytest.mark.parametrize("kind", ["create_agent", "Send"])
+@pytest.mark.parametrize("wanted", ["a", "b"])
+async def test_a_graph_called_in_a_node(kind, wanted):
+    """The order of the interrupts changes from run to run, and the yes still goes to the right one."""
+    paid, asked = [], []
+
+    @tool
+    async def pay(n: str) -> str:
+        "p"
+        asked.append(n)
+        first_time = asked.count(n) == 1
+        await asyncio.sleep(0.04 if (n == "b") == first_time else 0)
+        if interrupt(f"pay {n}?") != "yes":
+            return "refused"
+        paid.append(n)
+        return "paid"
+
+    def make(model, tools):
+        if kind == "create_agent":
+            return create_agent(model, tools, middleware=[StoppableMiddleware()])
+        return own_graph("own send", model, tools, None, 5000)
+
+    graph = bank(
+        paid, InMemorySaver(), "a", "b", make=lambda model, _, saver: called_in_a_node(make)(model, [pay], saver)
+    )
+    await graph.ainvoke({"messages": [HumanMessage("hi")]}, CONFIG, control=Stop())
+    while open_ := await aopen_interrupts(graph, CONFIG):
+        await go(
+            graph, await aresume(graph, {q.id: "yes" if q.value == f"pay {wanted}?" else "no" for q in open_}, CONFIG)
+        )
+    assert paid == [wanted]
+
+
+@pytest.mark.parametrize("route", ["state", "calls", "other key"])
+async def test_refuses_every_shared_task(route):
+    key = "chat" if route == "other key" else "messages"
+    tools: list = []
+    saver = InMemorySaver()
+    paid = []
+
+    def make(model, given, saver):
+        tools.extend(given)
+        schema = TypedDict("schema", {key: Annotated[list, add_messages]})
+
+        async def llm(state):
+            return {key: await areply(model.ainvoke, state[key], messages_key=key)}
+
+        def to(state):
+            if not state[key][-1].tool_calls:
+                return END
+            send = {"state": state, "calls": state[key][-1].tool_calls}
+            return Send("tools", send[route]) if route in send else "tools"
+
+        graph = StateGraph(schema)
+        graph.add_node("llm", llm)
+        graph.add_node("tools", ToolNode(tools, messages_key=key, awrap_tool_call=atool_call))
+        graph.add_edge(START, "llm")
+        graph.add_edge("tools", "llm")
+        graph.add_conditional_edges("llm", to, ["tools", END])
+        return graph.compile(checkpointer=saver)
+
+    for names, fine in ((("a", "b"), False), (("a",), True)):
+        config = {"configurable": {"thread_id": str(names)}}
+        graph = bank(paid, saver, *names, make=make)
+        await graph.ainvoke({key: [HumanMessage("hi")]}, config, control=Stop())
+        [pending, *_] = await aopen_interrupts(graph, config)
+        if fine:
+            await graph.ainvoke(await aresume(graph, {pending.id: "yes"}, config), config, control=Stop())
+        else:
+            with pytest.raises(SharedTask):
+                await aresume(graph, {pending.id: "yes"}, config)
+        tools.clear()
+    assert paid == ["a"]
+
+
+async def test_stopped_before_a_resumed_tool_goes_on():
+    """It may have done something before it asked, so "not run" would be a lie."""
+    paid = []
+    graph = bank(paid, InMemorySaver(), "a")
+    [id] = (await ask(graph)).values()
+    stop = Stop()
+    stop.stop()
+    await graph.ainvoke(await aresume(graph, {id: "yes"}, CONFIG), CONFIG, control=stop)
+    messages = (await graph.aget_state(CONFIG)).values["messages"]
+    assert paid == [] and [m.text for m in messages if m.type == "tool"] == [StopNotices().unfinished]
+
+
+async def test_nothing_to_carry_on():
+    graph = bank([], InMemorySaver(), "a")
+    assert await acarry_on(graph, CONFIG) is None
+    assert await aopen_interrupts(graph, CONFIG) == []
+
+
+async def test_what_langgraph_does_without_us():
+    """The reason for ids: a plain decision from an old card approves whatever is asked now. If this fails, LangGraph
+    got safer, and the docs should say so."""
+    paid = []
+    graph = bank(paid, InMemorySaver(), "something else")
+    await ask(graph)
+    await go(graph, Command(resume="yes"))
+    assert paid == ["something else"]

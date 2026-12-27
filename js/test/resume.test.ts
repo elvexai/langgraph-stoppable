@@ -1,0 +1,386 @@
+/** Resuming after an interrupt, one situation at a time. */
+
+import { setTimeout as sleep } from "node:timers/promises";
+import type { AIMessage } from "@langchain/core/messages";
+import type { RunnableConfig } from "@langchain/core/runnables";
+import { type StructuredToolInterface, tool } from "@langchain/core/tools";
+import {
+  type BaseCheckpointSaver,
+  Command,
+  END,
+  interrupt,
+  MemorySaver,
+  MessagesAnnotation,
+  Send,
+  START,
+  StateGraph,
+} from "@langchain/langgraph";
+import { ToolNode } from "@langchain/langgraph/prebuilt";
+import { createAgent } from "langchain";
+import {
+  carryOn,
+  DEFAULT_NOTICES,
+  NotWaiting,
+  openInterrupts,
+  reply,
+  resume,
+  SharedTask,
+  Stop,
+  stoppableTools,
+} from "langgraph-stoppable";
+import { stoppableMiddleware } from "langgraph-stoppable/middleware";
+import { describe, expect, test } from "vitest";
+import { z } from "zod";
+import { ai, Scripted, tc } from "./fakes.js";
+import { CONFIG, messagesOf, type Runs, say } from "./helpers.js";
+import { ownGraph } from "./world.js";
+
+type Make = (model: Scripted, tools: StructuredToolInterface[], saver: BaseCheckpointSaver) => unknown;
+
+/** A dead worker saves nothing more. LangGraph would still save the decision if a tool only failed. */
+class Mortal extends MemorySaver {
+  dead = false;
+
+  override async putWrites(...args: Parameters<MemorySaver["putWrites"]>) {
+    if (!this.dead) await super.putWrites(...args);
+  }
+}
+
+function bank(names: string[], { saver = new MemorySaver(), make, crash = [] }: Options = {}) {
+  const paid: string[] = [];
+  const pay = tool(
+    async ({ n }) => {
+      if (interrupt(`pay ${n}?`) !== "yes") return `refused ${n}`;
+      if (crash.includes(n)) {
+        crash.splice(crash.indexOf(n), 1);
+        (saver as Mortal).dead = true;
+        throw new Error("crash");
+      }
+      if (n === "two interrupts" && interrupt("really?") !== "yes") return "refused after all";
+      paid.push(n);
+      return `paid ${n}`;
+    },
+    { name: "pay", schema: z.object({ n: z.string() }) },
+  );
+  const model = new Scripted({ turns: [ai("look", ...names.map((n) => tc("pay", { n }))), ai("fine")] });
+  const middleware = [stoppableMiddleware({ checkpointer: saver })];
+  const graph = make
+    ? make(model, [pay], saver)
+    : createAgent({ model, tools: [pay], middleware, checkpointer: saver });
+  return { paid, graph: graph as Runs };
+}
+type Options = { saver?: MemorySaver; make?: Make; crash?: string[] };
+
+async function ask(graph: Runs): Promise<Record<string, string>> {
+  await graph.invoke(say(), { ...CONFIG, control: new Stop() });
+  return Object.fromEntries((await openInterrupts(graph, CONFIG)).map((q) => [q.value, q.id]));
+}
+
+const go = (graph: Runs, command: Command | null) => graph.invoke(command, { ...CONFIG, control: new Stop() });
+const open = async (graph: Runs) => (await openInterrupts(graph, CONFIG)).map((q) => q.value);
+const results = async (graph: Runs) => (await messagesOf(graph)).filter((m) => m.type === "tool").map((m) => m.text);
+
+test("one by one", async () => {
+  const { paid, graph } = bank(["a", "b", "c"]);
+  const ids = await ask(graph);
+  await go(graph, await resume(graph, { [ids["pay b?"]!]: "yes" }, CONFIG));
+  expect(paid).toEqual(["b"]);
+  expect(await open(graph)).toEqual(["pay a?", "pay c?"]);
+  await go(graph, await resume(graph, { [ids["pay a?"]!]: "no", [ids["pay c?"]!]: "yes" }, CONFIG));
+  expect(paid).toEqual(["b", "c"]);
+  expect(await open(graph)).toEqual([]);
+});
+
+test("old and double decisions", async () => {
+  const { paid, graph } = bank(["a", "b"]);
+  const ids = await ask(graph);
+  const a = ids["pay a?"]!;
+  const command = await resume(graph, { [a]: "yes" }, CONFIG);
+  // a double click, before the graph even runs
+  const error = await resume(graph, { [a]: "yes" }, CONFIG).catch((e) => e);
+  expect(error).toBeInstanceOf(NotWaiting);
+  expect(error.ids).toEqual(new Set([a]));
+  await go(graph, command);
+  for (const wrong of [{ [a]: "yes" }, { "made up": "yes" }, {}] as Record<string, string>[]) {
+    await expect(resume(graph, wrong, CONFIG)).rejects.toThrow(NotWaiting);
+  }
+  await graph.invoke(say("never mind"), { ...CONFIG, control: new Stop() });
+  await expect(resume(graph, { [ids["pay b?"]!]: "yes" }, CONFIG)).rejects.toThrow(NotWaiting);
+  expect(paid).toEqual(["a"]);
+  expect(await results(graph)).toEqual(["paid a", DEFAULT_NOTICES.unfinished]);
+});
+
+test("refuses a shared task", async () => {
+  const make: Make = (model, tools, saver) => ownGraph("own toolnode", model, tools, saver, 5000);
+  const { graph } = bank(["a", "b"], { make });
+  const [id] = Object.values(await ask(graph)) as [string];
+  await expect(resume(graph, { [id]: "yes" }, CONFIG)).rejects.toThrow(SharedTask);
+  expect(await open(graph), "a refused `resume` must not count").not.toEqual([]);
+  await resume(graph, { [id]: "yes" }, CONFIG, { allowSharedTask: true });
+
+  const alone = bank(["a"], { make });
+  const [its] = Object.values(await ask(alone.graph)) as [string];
+  await go(alone.graph, await resume(alone.graph, { [its]: "yes" }, CONFIG));
+  expect(alone.paid).toEqual(["a"]);
+});
+
+test("refuses a shared task in an agent of version v1", async () => {
+  const make: Make = (model, tools, checkpointer) => createAgent({ model, tools, checkpointer, version: "v1" });
+  const { graph } = bank(["a", "b"], { make });
+  const [id] = Object.values(await ask(graph)) as [string];
+  await expect(resume(graph, { [id]: "yes" }, CONFIG)).rejects.toThrow(SharedTask);
+});
+
+test("one task per call is fine, also in a subgraph", async () => {
+  const make: Make = (model, tools, saver) => ownGraph("own subgraph", model, tools, saver, 5000);
+  const { paid, graph } = bank(["a", "b"], { make });
+  const ids = await ask(graph);
+  await go(graph, await resume(graph, { [ids["pay b?"]!]: "yes" }, CONFIG));
+  expect(paid).toEqual(["b"]);
+});
+
+test("a crash after the decision", async () => {
+  const saver = new Mortal();
+  const { paid, graph } = bank(["a"], { saver, crash: ["a"] });
+  const [id] = Object.values(await ask(graph)) as [string];
+  await expect(go(graph, await resume(graph, { [id]: "yes" }, CONFIG))).rejects.toThrow("crash");
+  saver.dead = false;
+  const state = await graph.getState(CONFIG);
+  expect(state.tasks[0]?.interrupts, "LangGraph itself asks again. If not, we may not be needed").toHaveLength(1);
+  expect(await open(graph), "it was resumed already").toEqual([]);
+  await expect(resume(graph, { [id]: "no" }, CONFIG)).rejects.toThrow(NotWaiting);
+  await go(graph, await carryOn(graph, CONFIG));
+  expect(paid).toEqual(["a"]);
+});
+
+/** The last save of a dead worker lands while the next one is already looking. */
+class LateSaver extends MemorySaver {
+  held: Parameters<MemorySaver["putWrites"]> | undefined;
+  reads = 0;
+
+  override async putWrites(...args: Parameters<MemorySaver["putWrites"]>) {
+    if (args[1].some(([channel]) => channel === "__resume__")) {
+      this.held = args;
+      this.reads = 0;
+    } else await super.putWrites(...args);
+  }
+
+  override async getTuple(config: RunnableConfig) {
+    const found = await super.getTuple(config);
+    this.reads += 1;
+    if (this.held && this.reads === 2) await super.putWrites(...this.held);
+    return found;
+  }
+}
+
+test("a yes never counts for the next interrupt", async () => {
+  const saver = new LateSaver();
+  const { paid, graph } = bank(["two interrupts"], { saver });
+  const [id] = Object.values(await ask(graph)) as [string];
+  await go(graph, await resume(graph, { [id]: "yes" }, CONFIG));
+  expect(saver.held, "LangGraph saves the first decision together with the second interrupt").toBeDefined();
+  saver.reads = 0;
+  const command = await carryOn(graph, CONFIG);
+  expect(saver.reads).toBeGreaterThanOrEqual(2);
+  await go(graph, command);
+  expect(paid).toEqual([]);
+  expect(await open(graph)).toEqual(["really?"]);
+});
+
+test("two interrupts, one after the other", async () => {
+  const { paid, graph } = bank(["two interrupts"]);
+  const [first] = Object.values(await ask(graph)) as [string];
+  await go(graph, await resume(graph, { [first]: "yes" }, CONFIG));
+  const [second] = await openInterrupts(graph, CONFIG);
+  expect(second?.value).toBe("really?");
+  await expect(resume(graph, { [first]: "yes" }, CONFIG)).rejects.toThrow(NotWaiting);
+  await go(graph, await resume(graph, { [second!.id]: "yes" }, CONFIG));
+  expect(paid).toEqual(["two interrupts"]);
+});
+
+test("a lost decision beside an open interrupt", async () => {
+  const saver = new Mortal();
+  const { paid, graph } = bank(["a", "b"], { saver, crash: ["a"] });
+  const ids = await ask(graph);
+  await expect(go(graph, await resume(graph, { [ids["pay a?"]!]: "yes" }, CONFIG))).rejects.toThrow("crash");
+  saver.dead = false;
+  expect(await open(graph)).toEqual(["pay b?"]);
+  await go(graph, await carryOn(graph, CONFIG));
+  expect(paid).toEqual(["a"]);
+  expect(await open(graph)).toEqual(["pay b?"]);
+  await go(graph, await resume(graph, { [ids["pay b?"]!]: "no" }, CONFIG));
+  expect(paid).toEqual(["a"]);
+  expect(await open(graph)).toEqual([]);
+});
+
+test("a stop while a resumed interrupt is asked again", async () => {
+  // The tool may have paid before the crash, so "it was waiting for approval" would be wrong.
+  const saver = new Mortal();
+  const stop = new Stop();
+  const paid: string[] = [];
+  const pay = tool(
+    async ({ n }) => {
+      if (n === "b" && paid.length) {
+        await sleep(20); // until "a" has asked again, and "c" too
+        stop.stop();
+        await sleep(20);
+      }
+      if (interrupt(`pay ${n}?`) !== "yes") return "refused";
+      paid.push(n);
+      saver.dead = true;
+      throw new Error("crash");
+    },
+    { name: "pay", schema: z.object({ n: z.string() }) },
+  );
+  const make: Make = (model, _, checkpointer) =>
+    createAgent({ model, tools: [pay], middleware: [stoppableMiddleware({ checkpointer })], checkpointer });
+  const { graph } = bank(["a", "b", "c"], { saver, make });
+  const ids = await ask(graph);
+  await expect(go(graph, await resume(graph, { [ids["pay a?"]!]: "yes" }, CONFIG))).rejects.toThrow("crash");
+  saver.dead = false;
+  await graph.invoke(await resume(graph, { [ids["pay b?"]!]: "yes" }, CONFIG), { ...CONFIG, control: stop });
+  const { unfinished, waiting } = DEFAULT_NOTICES;
+  expect(paid).toEqual(["a"]);
+  expect(await results(graph)).toEqual([unfinished, unfinished, waiting]);
+});
+
+test("a decision never runs the tool of another one", async () => {
+  // The first may still be running. `resume` can't tell that from a crash.
+  const { graph } = bank(["a", "b"]);
+  const ids = await ask(graph);
+  await resume(graph, { [ids["pay a?"]!]: "yes" }, CONFIG);
+  const command = await resume(graph, { [ids["pay b?"]!]: "yes" }, CONFIG);
+  expect(command.resume).toEqual({ [ids["pay b?"]!]: "yes" });
+});
+
+/** Like a database: others get a turn while it works. */
+class SlowSaver extends MemorySaver {
+  override async getTuple(config: RunnableConfig) {
+    await sleep(2);
+    return super.getTuple(config);
+  }
+}
+
+test("clicks at the same moment", async () => {
+  // Only one counts. The other would resume the next interrupt of the tool, which nobody has seen.
+  for (let i = 0; i < 10; i++) {
+    const { paid, graph } = bank(["two interrupts", "b"], { saver: new SlowSaver() });
+    const ids = await ask(graph);
+    const first = ids["pay two interrupts?"] as string;
+    const all = Object.fromEntries(Object.values(ids).map((id) => [id, "yes"]));
+    const clicks = [all, all, { [first]: "yes" }, { [first]: "yes" }].map((a) => resume(graph, a, CONFIG));
+    const done = await Promise.allSettled(clicks);
+    const commands = done.flatMap((d) => (d.status === "fulfilled" ? [d.value] : []));
+    for (const d of done) if (d.status === "rejected") expect(d.reason).toBeInstanceOf(NotWaiting);
+    expect(commands.filter((c) => first in (c.resume as object))).toHaveLength(1);
+    for (const command of commands) await go(graph, command);
+    expect(paid).not.toContain("two interrupts");
+    expect(await open(graph)).toContain("really?");
+  }
+});
+
+describe("a graph called in a node", () => {
+  // `resume` can't look into the inner graph here. The docs say what makes it safe.
+  const agent: Make = (model, tools) => createAgent({ model, tools, middleware: [stoppableMiddleware()] });
+  const send: Make = (model, tools, saver) => ownGraph("own send", model, tools, saver, 5000);
+  test.each([
+    ["createAgent", agent, "a"],
+    ["createAgent", agent, "b"],
+    ["Send", send, "a"],
+    ["Send", send, "b"],
+  ] as const)("%s, yes only to %s", async (_, make, wanted) => {
+    // The order of the interrupts changes from run to run, and the yes still goes to the right one.
+    const paid: string[] = [];
+    const asked: string[] = [];
+    const pay = tool(
+      async ({ n }) => {
+        const firstTime = !asked.includes(n);
+        asked.push(n);
+        await sleep((n === "b") === firstTime ? 40 : 0);
+        if (interrupt(`pay ${n}?`) !== "yes") return "refused";
+        paid.push(n);
+        return "paid";
+      },
+      { name: "pay", schema: z.object({ n: z.string() }) },
+    );
+    const { graph } = bank(["a", "b"], {
+      make: (model, _tools, checkpointer) => {
+        const inner = make(model, [pay], undefined as never) as Runs;
+        return new StateGraph(MessagesAnnotation)
+          .addNode("call", async (state) => (await inner.invoke(state)) as typeof state)
+          .addEdge(START, "call")
+          .compile({ checkpointer });
+      },
+    });
+    await graph.invoke(say(), { ...CONFIG, control: new Stop() });
+    for (
+      let waiting = await openInterrupts(graph, CONFIG);
+      waiting.length;
+      waiting = await openInterrupts(graph, CONFIG)
+    ) {
+      const given = waiting.map((q) => [q.id, q.value === `pay ${wanted}?` ? "yes" : "no"]);
+      await go(graph, await resume(graph, Object.fromEntries(given), CONFIG));
+    }
+    expect(paid).toEqual([wanted]);
+  });
+});
+
+test("refuses a shared task that came with `Send`", async () => {
+  const make: Make = (model, tools, checkpointer) =>
+    new StateGraph(MessagesAnnotation)
+      .addNode("llm", async ({ messages }) => ({ messages: await reply((m, c) => model.invoke(m, c), messages) }))
+      .addNode("tools", new ToolNode(stoppableTools(tools)))
+      .addEdge(START, "llm")
+      .addEdge("tools", "llm")
+      .addConditionalEdges(
+        "llm",
+        (state) => {
+          const calls = (state.messages.at(-1) as AIMessage).tool_calls;
+          if (!calls?.length) return END;
+          return [new Send("tools", state)];
+        },
+        ["tools", END],
+      )
+      .compile({ checkpointer });
+  const two = bank(["a", "b"], { make });
+  const [id] = Object.values(await ask(two.graph)) as [string];
+  await expect(resume(two.graph, { [id]: "yes" }, CONFIG)).rejects.toThrow(SharedTask);
+  const alone = bank(["a"], { make });
+  const [its] = Object.values(await ask(alone.graph)) as [string];
+  await go(alone.graph, await resume(alone.graph, { [its]: "yes" }, CONFIG));
+  expect(alone.paid).toEqual(["a"]);
+});
+
+test("stopped before a resumed tool goes on", async () => {
+  // It may have done something before it asked, so "not run" would be a lie.
+  const { paid, graph } = bank(["a"]);
+  const [id] = Object.values(await ask(graph)) as [string];
+  const control = new Stop();
+  control.stop();
+  await graph.invoke(await resume(graph, { [id]: "yes" }, CONFIG), { ...CONFIG, control });
+  expect(paid).toEqual([]);
+  expect(await results(graph)).toEqual([DEFAULT_NOTICES.unfinished]);
+});
+
+test("nothing to carry on", async () => {
+  const { graph } = bank(["a"]);
+  expect(await carryOn(graph, CONFIG)).toBeNull();
+  expect(await openInterrupts(graph, CONFIG)).toEqual([]);
+});
+
+test("what LangGraph does without us", async () => {
+  // The reason for ids: a plain decision from an old card approves whatever is asked now. If this fails, LangGraph got
+  // safer, and the docs should say so.
+  const { paid, graph } = bank(["something else"]);
+  await ask(graph);
+  await go(graph, new Command({ resume: "yes" }));
+  expect(paid).toEqual(["something else"]);
+});
+
+test("nothing to carry on with when the resumed tool is done and another one still asks", async () => {
+  const { graph } = bank(["a", "b"]);
+  const ids = await ask(graph);
+  await go(graph, await resume(graph, { [ids["pay a?"]!]: "yes" }, CONFIG));
+  expect(await open(graph)).toEqual(["pay b?"]);
+  expect(await carryOn(graph, CONFIG)).toBeNull();
+});

@@ -1,0 +1,93 @@
+# Once a week: the tests with whatever is the newest release that day, and not what the lock files say. So we hear about it
+# when LangChain or LangGraph changes something that this package needs. No pull request waits for this.
+#
+# GitHub turns it off if nothing happens in the repository for 60 days.
+name: latest
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays, 6:17 UTC
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: latest
+env:
+  STOPPABLE_CONVERSATIONS: 8
+  STOPPABLE_SEED: ${{ github.run_number }}
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
+    env:
+      STOPPABLE_POSTGRES: host=127.0.0.1 port=5432 user=postgres
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: |
+          uv venv --python 3.14 .venv-latest
+          uv pip install --python .venv-latest --group dev -e .
+          uv pip list --python .venv-latest
+      - run: .venv-latest/bin/python -m pytest -n auto
+      - name: How long the tests took
+        if: ${{ !cancelled() && hashFiles('python/junit.xml') != '' }}
+        run: python3 scripts/slowest.py python/junit.xml >> "$GITHUB_STEP_SUMMARY"
+        working-directory: .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: test-times-python
+          path: python/junit.xml
+          if-no-files-found: ignore
+
+  typescript:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
+    env:
+      STOPPABLE_POSTGRES: host=127.0.0.1 port=5432 user=postgres
+    defaults:
+      run:
+        working-directory: js
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+      - run: npm ci --ignore-scripts
+      - run: >-
+          npm install --no-save --ignore-scripts
+          @langchain/anthropic@latest @langchain/core@latest @langchain/google@latest @langchain/langgraph@latest
+          @langchain/langgraph-checkpoint-postgres@latest @langchain/openai@latest deepagents@latest langchain@latest
+      - run: npm ls --depth 0
+      - run: npm run typecheck
+      - run: npm test
+      - name: How long the tests took
+        if: ${{ !cancelled() && hashFiles('js/junit.xml') != '' }}
+        run: python3 scripts/slowest.py js/junit.xml >> "$GITHUB_STEP_SUMMARY"
+        working-directory: .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: test-times-typescript
+          path: js/junit.xml
+          if-no-files-found: ignore

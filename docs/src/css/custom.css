@@ -1,0 +1,16 @@
+:root { --ifm-color-primary: #1c5d5a; --ifm-code-font-size: 90%; }
+[data-theme="dark"] { --ifm-color-primary: #6cc5bf; }
+
+/* Logos from Simple Icons, CC0 */
+:is(.lang-python, .lang-typescript)[role="tab"], .lang-python > a, .lang-typescript > div > a { display: flex; align-items: center; justify-content: flex-start; gap: 0.45em; }
+:is(.lang-python, .lang-typescript)[role="tab"]::before, .lang-python > a::before, .lang-typescript > div > a::before {
+  content: ""; width: 1.1em; height: 1.1em; flex: none; background: url("./python.svg") center / contain no-repeat;
+}
+.lang-typescript[role="tab"]::before, .lang-typescript > div > a::before { background-image: url("./typescript.svg"); }
+
+.stop-path { display: block; width: 100%; max-width: 44rem; margin: 1.5rem 0; font-size: 16px; }
+.docusaurus-mermaid-container { margin: 1.5rem 0; }
+
+:root { --docusaurus-highlighted-code-line-bg: #cfe8e5; }
+[data-theme="dark"] { --docusaurus-highlighted-code-line-bg: #1f4a4d; }
+.theme-code-block-highlighted-line { box-shadow: inset 4px 0 var(--ifm-color-primary); }

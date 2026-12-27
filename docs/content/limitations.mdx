@@ -1,0 +1,82 @@
+---
+title: Limitations
+---
+
+## What nobody can know
+
+If a tool had sent its request and was stopped before the response came, nobody knows whether it worked. The model is told exactly that. It can check, or ask the user.
+
+## Which tool a human-in-the-loop decision is for
+
+In a custom graph, if several [human-in-the-loop](guides/human-in-the-loop.mdx) tools run inside a node that you wrote yourself, a yes can reach the wrong one, and this package can't see it. See [what is safe and what isn't](guides/custom-graphs.mdx#tools-inside-a-node-that-you-wrote).
+
+## Things that take longer to stop
+
+- Your own nodes, and slow code in other middleware. They [check for a stop](guides/custom-graphs.mdx#your-own-nodes) or run to their end.
+- Tools that ignore being <Py>cancelled, and sync tools that don't [check for a stop](guides/stopping.mdx#synchronous)</Py><Ts>aborted</Ts>, up to <Py>`stop_timeout`</Py><Ts>`stopTimeout`</Ts>. After that they are left behind, but nothing can end them.
+
+<Ts>
+
+Tools that work without ever waiting for something block all of JavaScript. A stop only arrives when they are done.
+
+</Ts>
+
+## Only a stop is a stop
+
+A crash, a cancelled run or a failing tool isn't one. The next message still works, because the conversation is repaired first. But text that wasn't saved yet is lost, and so is what a subgraph did in that turn. So [don't cancel a run to stop it](index.mdx#why-not-just-cancel).
+
+## What a stopped subagent did
+
+The main agent only reads that the task may or may not have taken effect, and with deepagents, files that the subagent wrote can be gone. See [Subagents](guides/subagents.mdx#things-to-watch-out-for).
+
+## What the model isn't told
+
+If a tool changed the state of the graph with a <Api name="Command" />, and the user wrote something while another tool was waiting for a human-in-the-loop decision, LangGraph drops that change. The model then reads that the tool may or may not have taken effect, even though it had finished. Its result would claim something that's no longer there.
+
+## Shallow checkpointers
+
+They work with <Py>`create_agent`</Py><Ts>`createAgent`</Ts> and custom graphs, but not with deepagents. See [Persistence](guides/persistence.mdx#shallow-checkpointers).
+
+## Not supported
+
+- `RemoteGraph`, and graphs that you deploy to LangSmith (formerly LangGraph Platform). They have a cancel of their own, `client.runs.cancel`.
+- Going back to an older checkpoint with `checkpoint_id`. Not tested.
+
+## Versions
+
+We only test the newest versions. Older ones, down to the minimum here, should work, but we don't check them. If something breaks with an older version, update first.
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+| | Minimum | Tested with |
+|---|---|---|
+| Python | 3.11 | 3.14 |
+| langgraph | 1.2.20 | 1.3.6 |
+| langchain-core | 1.7.0 | 1.9.6 |
+| langchain | 1.4.7 | 1.7.1 |
+| deepagents, optional | 0.7.32 | 0.7.56 |
+
+Tested with the checkpointers for memory, SQLite, Postgres and shallow Postgres, and with the adapters for Anthropic, OpenAI and Gemini. Most of the models' replies were made up for the tests. It also ran once with the real services of Anthropic and OpenAI.
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+| | Minimum | Tested with |
+|---|---|---|
+| Node.js | 20.3 | 26, the current LTS |
+| @langchain/langgraph | 1.7.0 | 1.8.0 |
+| @langchain/core | 1.3.7 | 1.5.4 |
+| langchain, for the middleware | 1.6.4 | 1.6.11 |
+| deepagents, optional | 1.17.0 | 1.17.3 |
+
+Tested with the checkpointers for memory and Postgres, and with the adapters for Anthropic, OpenAI and Gemini. The models' replies were made up for the tests, and didn't come from the real services.
+
+Also good to know:
+
+- LangChain.js skips the `afterAgent` of other middleware after some stops.
+- LangChain's types for agents don't know `control` yet, so put the options in a variable first, [as in the example](getting-started.mdx#stop-an-agent-and-send-the-next-message).
+- The package is ESM only.
+
+</TabItem>
+</Tabs>

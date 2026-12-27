@@ -1,0 +1,5 @@
+extend = "../python/pyproject.toml"
+
+[lint.per-file-ignores]
+"*" = ["ANN202"]
+"examples/approvals.py" = ["ASYNC250"]  # a terminal program may wait for `input()`

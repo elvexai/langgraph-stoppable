@@ -1,0 +1,41 @@
+---
+title: Background tasks
+---
+
+Some work is slow, such as exporting many orders. The agent can start it in the background and do something else in the meantime. The tool only starts the job, and returns right away.
+
+Decide first what should happen to a job when the reply ends:
+
+- [It ends too](#jobs-that-end-with-the-reply). This is simpler, and what users expect when they stop the agent.
+- [It goes on](#jobs-that-go-on-after-the-reply), and the agent hears about it later. For work that takes longer than a user wants to wait.
+
+## Jobs that end with the reply
+
+One tool starts an export, and another one waits for its result. When the reply ends, `send` cancels the jobs that still run, and gives them 5 seconds to clean up:
+
+<Example python="background_tasks.py" typescript="background-tasks.ts" name="reply" />
+
+<Py>`export_orders` and `delete_file`</Py><Ts>`exportOrders` and `deleteFile`</Ts> are your own functions. Give both tools to your agent, and add <Api name="StoppableMiddleware" /> as usual.
+
+You stop the reply as always, with <Api name="astop" />. The stream then ends, and with it the jobs. That's also true if the agent forgets to collect a result, or if the reply fails. Wait until `send` returns before you send the next message. A job that needs more than 5 seconds to clean up is left behind and goes on by itself.
+
+## Jobs that go on after the reply
+
+Here, a stop only ends the reply. When the job is done, the agent gets a message about it, which goes into the same queue as the messages of the user. <Py>`Queue` and `send_all`</Py><Ts>`Queue` and `sendAll`</Ts> are from [Message queueing](queueing.mdx):
+
+<Example python="background_tasks.py" typescript="background-tasks.ts" name="later" />
+
+| When the job ends | What happens |
+|---|---|
+| The agent is working | The message comes right after the reply |
+| Nothing is running | The message starts a new reply |
+| The user stopped the last reply with <Py>`stop_all`</Py><Ts>`stopAll`</Ts> | The message waits until the user writes again, so that the agent doesn't start by itself |
+| A tool waits for a [human-in-the-loop](human-in-the-loop.mdx) decision | The message waits for the decision, because a new message would close the question |
+
+Three things to keep in mind:
+
+- **The message has the role `user`**, because the tool call already has its result: "Started." Tell the model in your system prompt that `<job>` messages come from your app.
+- **Nothing ends these jobs.** If users should be able to cancel one, <Py>keep its task and call `cancel()`</Py><Ts>pass it a `signal` that you can abort</Ts>, as in the first example.
+- **The jobs and the queue are only in memory.** They are gone if the server restarts. In production, use a job queue such as <Py>Celery</Py><Ts>BullMQ</Ts>, keep the messages in your database, and use [a lock for each thread](production.mdx#one-run-at-a-time).
+
+If the slow work is an agent of its own, look at [async subagents](subagents.mdx#subagents-on-another-server-keep-working) in deepagents first.
