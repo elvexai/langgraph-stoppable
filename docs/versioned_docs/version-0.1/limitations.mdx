@@ -1,0 +1,61 @@
+---
+title: Limitations
+---
+
+## What to know before you ship
+
+- **Nobody can know whether a tool worked** if it had sent its request and was stopped before the response came. The model is told exactly that. It can check, or ask the user.
+- **Only a stop is a stop.** After a crash, a cancelled run or a failing tool, the next message still works, because the conversation is repaired first. But text that wasn't saved yet is lost, and so is what a subgraph did in that turn. So [don't cancel a run to stop it](index.mdx#why-not-just-cancel).
+- **An approval can reach the wrong tool** if several tools ask the user inside a node that you wrote yourself, and this package can't see it. See [what is safe and what isn't](guides/custom-graphs.mdx#tools-inside-a-node-that-you-wrote).
+- **The main agent doesn't know what a stopped subagent did.** With deepagents, files that the subagent wrote [can be gone](guides/subagents.mdx#things-to-watch-out-for).
+- **Sometimes a finished tool counts as unsure.** If it changed the state of the graph with a <Py>[`Command`](https://reference.langchain.com/python/langgraph/types/Command)</Py><Ts>[`Command`](https://reference.langchain.com/javascript/langchain-langgraph/index/Command)</Ts>, and the user wrote something while another tool was waiting for a decision, LangGraph drops that change. So the model reads that the tool may or may not have taken effect.
+
+## What takes longer to stop
+
+- Your own nodes, and slow code in other middleware. They [check for a stop](guides/custom-graphs.mdx#your-own-nodes) or run to their end.
+- Tools that ignore being <Py>cancelled, and sync tools that don't [check for a stop](guides/stopping.mdx#synchronous)</Py><Ts>aborted</Ts>. After <Py>`stop_timeout`</Py><Ts>`stopTimeout`</Ts> they are left behind, but nothing can end them.<Ts> Tools that work without ever waiting for something block all of JavaScript until they are done.</Ts>
+
+## Not supported
+
+- `RemoteGraph`, and graphs that you deploy to LangSmith (formerly LangGraph Platform). They have a cancel of their own, `client.runs.cancel`.
+- Going back to an older checkpoint with `checkpoint_id`. Not tested.
+- [Shallow checkpointers](guides/persistence.mdx#shallow-checkpointers) with deepagents.
+
+## Versions
+
+We only test the newest versions. Older ones, down to the minimum here, should work. If something breaks, update first.
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+| | Minimum | Tested with |
+|---|---|---|
+| Python | 3.11 | 3.14 |
+| langgraph | 1.2.20 | 1.3.6 |
+| langchain-core | 1.7.0 | 1.9.6 |
+| langchain | 1.4.7 | 1.7.1 |
+| deepagents, optional | 0.7.32 | 0.7.56 |
+
+Tested with the checkpointers for memory, SQLite, Postgres and shallow Postgres, and with the adapters for Anthropic, OpenAI and Gemini. Most of the models' replies were made up for the tests. Before a release, the tests also run with the real services of all three.
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+| | Minimum | Tested with |
+|---|---|---|
+| Node.js | 20.3 | 26, the current LTS |
+| @langchain/langgraph | 1.7.0 | 1.8.0 |
+| @langchain/core | 1.3.7 | 1.5.4 |
+| langchain, for the middleware | 1.6.4 | 1.6.11 |
+| deepagents, optional | 1.17.0 | 1.17.3 |
+
+Tested with the checkpointers for memory and Postgres, and with the adapters for Anthropic, OpenAI and Gemini. Most of the models' replies were made up for the tests. Before a release, the tests also run with the real services of all three.
+
+Also good to know:
+
+- LangChain.js skips the `afterAgent` of other middleware after some stops.
+- LangChain's types for agents don't know `control` yet, so put the options in a variable first, [as in the example](getting-started.mdx#stop-an-agent-and-send-the-next-message).
+- The package is ESM only.
+
+</TabItem>
+</Tabs>

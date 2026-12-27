@@ -1,0 +1,62 @@
+---
+title: Custom LangGraph graphs
+---
+
+A graph that you built with <Api name="StateGraph" /> has no middleware. Instead, the model call goes through <Api name="reply" />, and the tools go through <Api name="stoppable_tools" />:
+
+<Example python="custom_graph.py" typescript="custom-graph.ts" name="graph" />
+
+Run it with a <Api name="Stop" /> as `control`, [as with an agent](../getting-started.mdx#stop-an-agent-and-send-the-next-message).
+
+<Api name="reply" /> repairs the conversation if an earlier run broke off, and then calls the model. After a stop, it returns the text so far without tool calls, so your routing ends the turn as usual. Two rules come with that:
+
+- **Pass the messages of the state as they are.** A repair saves the whole list again. So if you trim it or add a system message, do that inside the function that calls the model, as with the system message in the example.
+- **Clean text after <Api name="reply" />, not before.** After a stop, the text so far comes straight from the model.
+
+<Ts>**Give the model the config that <Api name="reply" /> hands over**, as in the example, and not the one of your node. Otherwise a stop doesn't reach the model.</Ts>
+
+The messages must use LangGraph's <Api name="add_messages" />. If they aren't under `messages` in your state, pass <Py>`messages_key`</Py><Ts>`messagesKey`</Ts>.
+
+<Py>In a sync graph, use [`reply`](../reference/python.md#reply) and [`tool_call`](../reference/python.md#tool_call) in the same places: `reply(model.invoke, ...)` and `ToolNode(tools, wrap_tool_call=tool_call)`.</Py>
+
+## One task for each call
+
+The example sends each tool call to a task of its own, with <Api name="Send" />. You need this if any of your tools ask the user. Otherwise [an approval can reach the wrong tool](human-in-the-loop.mdx#several-tools-in-one-task), and <Api name="resume" /> refuses. Without such tools, LangGraph's own <Api name="tools_condition" /> is fine.
+
+### Tools inside a node that you wrote
+
+<Api name="resume" /> can't look into a function that you wrote as a node. If tools interrupt in there, make sure that each has a task of its own:
+
+| In your node | Safe? | |
+|---|---|---|
+| You call an agent from <Api name="create_agent" /> | Yes | It gives each call its own task |
+| You call a graph that [uses `Send`](#one-task-for-each-call) | Yes | |
+| You call a graph that doesn't use `Send` | **No** | Use `Send` in it. Or add that graph itself as the node, and <Api name="resume" /> refuses when it isn't safe |
+| You run several tools that interrupt, at once | **No** | Give them to a <Api name="ToolNode" />, one per `Send` |
+| You run them one after the other | **No** | LangGraph runs the whole node again after each resume. The first tool would pay twice |
+| You interrupt once for all of it, before you do anything | Yes | For example "Which of these should I pay?" |
+
+## Your own nodes
+
+After a stop, your other nodes still run, so that the graph can finish and save its state. In nodes that are slow, change something or ask the user, check <Api name="stopped" /> first:
+
+<Example python="custom_graph.py" typescript="custom-graph.ts" name="node" />
+
+## Subgraphs
+
+They need nothing extra. But LangGraph gives a subgraph's messages to the parent only when the subgraph ends. After a stop, it ends normally. If the run crashes, or the user writes something while the subgraph waits at an interrupt, everything it did in that turn is gone from the conversation.
+
+## The smaller pieces
+
+If <Api name="reply" /> doesn't fit, build your own node:
+
+| | |
+|---|---|
+| <Api name="model_call" /> | Runs a model. Returns <Api name="CutOff" /> after a stop |
+| <Api name="tool_call" /> | Runs a tool<Ts>, in a tool node that you wrote yourself</Ts> |
+| <Api name="repair" /> | Gives every tool call its result |
+| <Api name="note" /> | The note, if the user stopped and this run doesn't have it yet |
+| <Api name="stopped" /> | Whether the user stopped this run |
+| <Api name="current_stop" /> | The <Api name="Stop" /> itself |
+
+<Py>Those with an `a` in front are for async graphs. Sync graphs have the same ones without it.</Py>

@@ -1,0 +1,302 @@
+---
+title: Stopping
+---
+
+Give each run a <Api name="Stop" /> of its own, with an id that you make up. To end the run, call <Api name="astop" /> with the thread and that id. You can call it from anywhere: the same process, another request or another server. The stop goes through your checkpointer, so [both sides need the same one](persistence.mdx#which-checkpointer).
+
+In these examples, `agent` is what <Api name="create_agent" /> gave you. A graph from <Api name="create_deep_agent" /> or `StateGraph.compile()` works the same way.
+
+<Example python="agent.py" typescript="agent.ts" name="chat" />
+
+<Api name="astop" /> returns once the stop is saved, and the run ends a moment later, usually within half a second. **Wait for the stream to end before you send the next message.** If another process reads the stream, [`astop` can wait for you](#wait-until-the-run-has-ended).
+
+## The run id
+
+Let your client make up the id and send it with the message. Then it can stop the run without waiting for an answer from the server. Any unique text works, such as a UUID. Use a new one for each run, also when you [resume](human-in-the-loop.mdx).
+
+With the id, a stop always hits the right run. If the run hasn't begun yet, it stops as soon as it begins, before the model is called. If it's over, nothing happens, and the next run isn't affected. In both cases, <Api name="astop" /> returns <Py>`False`</Py><Ts>`false`</Ts>, because no model or tool was working. That isn't an error, and it doesn't say whether the run has ended.
+
+### Without an id
+
+You can leave the id out in both places. Then <Api name="astop" /> stops [the latest run of the thread](../how-it-works.mdx#does-a-stop-belong-to-a-run-or-a-thread). That's fine for a script. In an app, a stop right after sending the message can come before the run has begun and get lost, and a late one can stop the next run.
+
+## Wait until the run has ended
+
+The code that reads the stream sees when it ends. The server that gets the request to stop often can't see that. Pass `wait` there, the most <Py>seconds</Py><Ts>milliseconds</Ts> that you want to wait:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph.state import CompiledStateGraph
+from langgraph_stoppable import astop
+
+
+async def stop_and_wait(agent: CompiledStateGraph, config: RunnableConfig, run_id: str) -> bool:
+    """Whether you can send the next message now."""
+    try:
+        await astop(agent, config, run_id=run_id, wait=10)
+    except TimeoutError:
+        return False
+    return True
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import type { RunnableConfig } from "@langchain/core/runnables";
+import { type Graph, stop } from "langgraph-stoppable";
+
+/** Whether you can send the next message now. */
+async function stopAndWait(agent: Graph, config: RunnableConfig, runId: string): Promise<boolean> {
+  try {
+    await stop(agent, config, { runId, wait: 10_000 });
+  } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") return false;
+    throw error;
+  }
+  return true;
+}
+```
+
+</TabItem>
+</Tabs>
+
+- **It returns:** the run has ended, and everything is saved, with every `durability`. One exception: if a server saves nothing for 6 seconds while a model or tool works, we count it as dead. If it was only stuck, its run may still go on.
+- **It <Py>raises a `TimeoutError`</Py><Ts>throws a `TimeoutError`</Ts>:** it couldn't be sure in time. The stop is saved all the same. Call it again, or look at the thread, for example with <Api name="open_interrupts" />.
+
+A tool that [was left behind](#how-tools-are-stopped) may still be working after that, but it can't change the conversation any more.
+
+### When it can't be sure
+
+LangGraph doesn't save that a run has ended, so we conclude it from what is saved. You can get the `TimeoutError` although the run is over, if:
+
+- It failed, or it was cancelled between two model or tool calls.
+- Its server died. If that was during a model or tool call, you find out after 6 seconds, so wait longer than that.
+- It resumed one of several [open interrupts](human-in-the-loop.mdx), and the others still wait.
+- It was paused with <Py>`interrupt_before` or `interrupt_after`</Py><Ts>`interruptBefore` or `interruptAfter`</Ts>.
+- It never got to a model or tool, or it has another <Py>`run_id`</Py><Ts>`runId`</Ts>.
+- A newer run of the thread is working. Then that one has to end too.
+
+## How tools are stopped
+
+[Subagents](subagents.mdx) stop together with the tool that started them.
+
+A tool that was stopped may already have done its work, and the model may try it again. So [make it safe to run twice](production.mdx#make-a-tool-safe-to-run-twice).
+
+### Asynchronous
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+A stop signal cancels async tools by raising an [`asyncio.CancelledError`](https://docs.python.org/3/library/asyncio-exceptions.html#asyncio.CancelledError). You can catch it to clean up, as in all asyncio code. Then raise it again:
+
+```python
+import asyncio
+
+from langchain_core.tools import tool
+
+
+@tool
+async def export(path: str) -> str:
+    """Export the report."""
+    try:
+        ...
+    except asyncio.CancelledError:
+        await remove_half_written_file(path)  # your own code
+        raise
+```
+
+If you return a text instead, the model reads that as the tool's result, for example how far it got.
+
+A tool gets 5 seconds to end. After that it's left behind, and the model reads that it may or may not have taken effect. `StoppableMiddleware(saver, stop_timeout=1)` changes the time. It only counts after a stop.
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+JavaScript can't cancel a function from outside. A stop aborts the `signal` in the tool's config, so pass it on to whatever takes time:
+
+```ts
+import { tool } from "langchain";
+import * as z from "zod";
+
+const search = tool(
+  async ({ query }, config) => {
+    const response = await fetch(`https://example.com/?q=${encodeURIComponent(query)}`, { signal: config.signal });
+    return response.text();
+  },
+  { name: "search", description: "Search the web.", schema: z.object({ query: z.string() }) },
+);
+```
+
+With `tool()` and a Zod schema, LangChain.js itself gives up on the tool as soon as the signal aborts. What it returns after that is lost, and the model reads that it may or may not have taken effect. A tool that never looks at the signal keeps working in the background.
+
+Other kinds of tools, such as `DynamicStructuredTool`, get 5 seconds to end, and what they return in that time counts. `stoppableMiddleware({ checkpointer, stopTimeout: 1000 })` changes the time, in milliseconds. It only counts after a stop.
+
+</TabItem>
+</Tabs>
+
+### Synchronous
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+Sync tools run in a thread, and Python can't stop a thread from outside. So a long one should check <Api name="stopped" /> itself. The model reads what it returns:
+
+<Example python="sync_tools.py" name="checks" />
+
+If it waits for something, let it wait for a stop at the same time:
+
+<Example python="sync_tools.py" name="waits" />
+
+A sync tool that never checks **holds up the end of the stream**, until it's done or the `stop_timeout` is over. If yours are slow and you can't change them, choose a shorter `stop_timeout`.
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+A tool that works without ever waiting for something blocks all of JavaScript, so a stop can't reach it until it's done. If it takes long, let it pause now and then, for example with `await new Promise((resolve) => setTimeout(resolve, 0))`, and end when <Api name="stopped" /> says so.
+
+</TabItem>
+</Tabs>
+
+### When the model stops
+
+<Py>In an async graph, a stop cancels the model call, which closes the connection to the provider.</Py><Ts>A stop aborts the model call, which closes the connection to the provider.</Ts> Whether the provider then stops generating, and what it charges, is up to the provider.
+
+<Py>
+
+## Sync graphs
+
+The same middleware works with `stream` and `invoke`. Use [`stop`](../reference/python.md#stop-1) instead of <Api name="astop" />:
+
+<Example python="sync.py" name="chat" />
+
+Two things are different from an async graph:
+
+- The run ends without waiting for the model. The model call itself ends at its next token.
+- Tools can't be cancelled, so [they should check for a stop](#synchronous).
+
+The other functions have a sync version too, without the `a` in front.
+
+</Py>
+
+## Streaming modes
+
+If a stop cuts off a reply, the agent keeps the text so far. That needs a model that streams, which depends on how you run the graph:
+
+| How you run it | What's kept of a cut-off reply |
+|---|---|
+| <Py>`stream_mode="messages"`, also in a list with others, or `astream_events`</Py><Ts>`streamMode: "messages"`, also in a list with others, or `streamEvents`</Ts> | The text so far |
+| <Py>Only `"updates"` or `"values"`, or `ainvoke`</Py><Ts>Only `"updates"` or `"values"`, or `invoke`</Ts> | Nothing. Nobody has seen any of it yet |
+
+A model that you made with <Py>`streaming=True`</Py><Ts>`streaming: true`</Ts> always streams, so its text is always kept.<Py> Stops also work with `version="v2"`.</Py>
+
+## Show a stop in your UI
+
+After a stop, the conversation has messages that nobody wrote, such as "[The user stopped you here.]". **They also arrive in the stream**, at its end. <Api name="mark_of" /> tells you which ones these are, so you can show something else there, such as a divider:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langgraph_stoppable import mark_of
+
+state = await agent.aget_state(config)
+history = [
+    {"type": message.type, "text": message.text, "mark": mark_of(message)}
+    for message in state.values["messages"]
+]
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { markOf } from "langgraph-stoppable";
+
+const state = await agent.getState(config);
+const history = state.values.messages.map((message) => ({
+  type: message.type,
+  text: message.text,
+  mark: markOf(message),
+}));
+```
+
+</TabItem>
+</Tabs>
+
+| Mark | The message says that |
+|---|---|
+| `"note"` | the user stopped here |
+| `"unfinished"` | a tool may or may not have taken effect, because of a stop, a crash or [a new message instead of a decision](human-in-the-loop.mdx#in-a-web-app) |
+| `"waiting"` | a tool had just asked the user something when the stop came |
+| `"not_run"` | a tool never started |
+| `"cut_off"` | the model was stopped while it wrote the tool call |
+| <Py>`None`</Py><Ts>`undefined`</Ts> | nothing about a stop. It's an ordinary message |
+
+It works for the messages in a stream too. To show only what the model writes, skip everything that isn't an `AIMessageChunk`, as in [the web server example](production.mdx#a-web-server).
+
+### Was this run stopped?
+
+Keep the <Api name="Stop" /> of the run in a variable, such as `control`. When the stream has ended, `control.stopped` says whether the run was stopped, also from another server.
+
+## Change what the model is told
+
+After a stop, the model reads [a notice](../index.mdx#what-the-model-reads-after-a-stop) in place of each missing result, and one at the end. <Api name="StopNotices" /> changes them:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langgraph_stoppable import StopNotices
+from langgraph_stoppable.middleware import StoppableMiddleware
+
+notices = StopNotices(
+    unfinished="Cancelled by the user. Check whether it worked before you try again.",
+    note=None,
+)
+StoppableMiddleware(saver, notices=notices)
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { stoppableMiddleware } from "langgraph-stoppable/middleware";
+
+stoppableMiddleware({
+  checkpointer,
+  notices: {
+    unfinished: "Cancelled by the user. Check whether it worked before you try again.",
+    note: null,
+  },
+});
+```
+
+</TabItem>
+</Tabs>
+
+Without `note`, the model isn't told that the user stopped it. Be careful with `unfinished`: the tool may have done its work, so don't say that it didn't.
+
+## Without a checkpointer
+
+If you have the <Api name="Stop" /> of the run at hand, such as in a script or a test, call <Api name="stop" /> on it<Py>, from any thread</Py>. That ends the run at once and needs no checkpointer. It only works in the process that has the run.
+
+## Troubleshooting
+
+### A stop does nothing
+
+The run continues to its end, there is no error, and <Api name="astop" /> returns <Py>`False`</Py><Ts>`false`</Ts> although a model or tool was working. Check these:
+
+- **The run has no <Api name="Stop" />.** Each run needs a new one as `control`, also when you resume.
+- **The agent doesn't have the middleware.** In a custom graph, the model call and the tools need [our functions](custom-graphs.mdx).
+- **The checkpointers are different.** <Py>`InMemorySaver`</Py><Ts>`MemorySaver`</Ts> only works in one process. Both sides need the same database, and the same `thread_id`.
+- **The <Py>`run_id`</Py><Ts>`runId`</Ts> isn't the one of the run.**
+
+To see how far a stop got, [turn on logging](logging.mdx#find-out-why-a-stop-did-nothing).
+
+### A stop takes long
+
+Something ignores it, usually [a tool](#how-tools-are-stopped) or [a node of your own](custom-graphs.mdx#your-own-nodes).

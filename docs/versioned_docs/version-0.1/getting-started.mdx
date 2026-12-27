@@ -1,0 +1,158 @@
+---
+title: Getting started
+---
+
+## Install
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```bash
+pip install langgraph-stoppable
+```
+
+It needs Python 3.11 and LangGraph 1.2.20 or newer.
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```bash
+npm install langgraph-stoppable
+```
+
+There are only pre-releases so far. It needs Node 20.3 and LangGraph.js 1.7 or newer.
+
+</TabItem>
+</Tabs>
+
+:::note
+
+This package is for graphs that run in your own process, and [not for graphs that you deploy to LangSmith](limitations.mdx#not-supported).
+
+:::
+
+## Stop an agent and send the next message
+
+This program stops the agent in the middle of a story, and then sends the next message:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+import asyncio
+import uuid
+
+from langchain.agents import create_agent
+from langgraph.checkpoint.memory import InMemorySaver
+
+from langgraph_stoppable import Stop, astop
+from langgraph_stoppable.middleware import StoppableMiddleware
+
+saver = InMemorySaver()  # In production, use a persistent checkpointer, such as Postgres.
+
+agent = create_agent(
+    "anthropic:claude-haiku-5-5",  # Needs langchain-anthropic and ANTHROPIC_API_KEY. Any other model works too.
+    middleware=[
+        # Your other middleware goes here.
+        StoppableMiddleware(saver),  # Always last.
+    ],
+    checkpointer=saver,  # The same one that StoppableMiddleware gets.
+)
+config = {"configurable": {"thread_id": "1"}}
+
+
+async def send(text: str, run_id: str) -> None:
+    async for token, _ in agent.astream(
+        {"messages": [("user", text)]},
+        config,
+        control=Stop(run_id=run_id),  # This is what makes the run stoppable. Make a new one for each run.
+        stream_mode="messages",
+    ):
+        print(token.text, end="", flush=True)
+
+
+async def stop_soon(run_id: str) -> None:
+    await asyncio.sleep(2)
+    # With a checkpointer that all servers share, you can call this on any of them, even before the run has begun.
+    await astop(agent, config, run_id=run_id)
+
+
+async def main() -> None:
+    run_id = str(uuid.uuid4())  # In a web app, the page makes this up, so that it can stop the run right away.
+    # The stream ends by itself after the stop. Always wait for that before you send the next message.
+    await asyncio.gather(send("Tell me a long story about a lighthouse.", run_id), stop_soon(run_id))
+
+    print("\n\n--- next message ---\n")
+    await send("What was the last thing you told me?", str(uuid.uuid4()))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { MemorySaver } from "@langchain/langgraph";
+import { createAgent } from "langchain";
+import { Stop, stop } from "langgraph-stoppable";
+import { stoppableMiddleware } from "langgraph-stoppable/middleware";
+
+const checkpointer = new MemorySaver(); // In production, use a persistent checkpointer, such as Postgres.
+
+const agent = createAgent({
+  model: "anthropic:claude-haiku-5-5", // Needs @langchain/anthropic and ANTHROPIC_API_KEY. Any other model works too.
+  middleware: [
+    // Your other middleware goes here.
+    stoppableMiddleware({ checkpointer }), // Always last.
+  ],
+  checkpointer, // The same one that stoppableMiddleware gets.
+});
+
+const config = { configurable: { thread_id: "1" } };
+
+async function send(text: string, runId: string) {
+  // Keep the options in a variable: LangChain's types don't list `control` yet.
+  const options = {
+    ...config,
+    control: new Stop({ runId }), // This is what makes the run stoppable. Make a new one for each run.
+    streamMode: "messages" as const,
+  };
+  const stream = await agent.stream({ messages: [{ role: "user", content: text }] }, options);
+  for await (const [token] of stream) process.stdout.write(token.text);
+}
+
+const runId = crypto.randomUUID(); // In a web app, the page makes this up, so that it can stop the run right away.
+
+// With a checkpointer that all servers share, you can call this on any of them, even before the run has begun.
+setTimeout(() => stop(agent, config, { runId }), 2000);
+await send("Tell me a long story about a lighthouse.", runId);
+
+// The stream has ended by itself. Always wait for that before you send the next message.
+console.log("\n\n--- next message ---\n");
+await send("What was the last thing you told me?", crypto.randomUUID());
+```
+
+</TabItem>
+</Tabs>
+
+:::warning[Two rules for the middleware]
+
+- **<Py>[`StoppableMiddleware`](./reference/python.md#stoppablemiddleware)</Py><Ts>[`stoppableMiddleware`](./reference/typescript/middleware.md#stoppablemiddleware)</Ts> has to be last in the list.** Otherwise, middleware that removes personal data, for example, never sees a text that was cut off. [Put it last](guides/agents.mdx#put-it-last) has the details.
+- **It needs the same checkpointer as the agent.**
+
+:::
+
+If you built your graph with <Py>[`StateGraph`](https://reference.langchain.com/python/langgraph/graph/state/StateGraph)</Py><Ts>[`StateGraph`](https://reference.langchain.com/javascript/langchain-langgraph/index/StateGraph)</Ts>, use [these functions](guides/custom-graphs.mdx) instead of the middleware.
+
+## Add it to an app that you already have
+
+Add the middleware, and pass a new <Py>[`Stop`](./reference/python.md#stop)</Py><Ts>[`Stop`](./reference/typescript/index.md#stop-1)</Ts> as `control` to each run. There's nothing to migrate. Old threads that no longer work because a run was cancelled in the middle of a tool call are repaired with the next message.
+
+## Next
+
+- [How it works](how-it-works.mdx): what happens at a stop
+- [Stopping](guides/stopping.mdx): run ids, what tools should do, and how to show a stop
+- [Message queueing](guides/queueing.mdx): let people write while the agent works
+- [Running in production](guides/production.mdx): a web server, one run at a time, and crashes

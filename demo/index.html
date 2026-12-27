@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>langgraph-stoppable demo</title>
+<style>
+  :root { --ink: #1c2024; --soft: #6b737c; --line: #dfe3e6; --good: #18794e; --bad: #c62a2f; }
+  * { box-sizing: border-box; margin: 0; }
+  body { height: 100dvh; display: flex; flex-direction: column; gap: 14px; padding: 16px; background: #eef0f2;
+    color: var(--ink); font: 20px/1.4 system-ui, sans-serif; }
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  section { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: #fff;
+    border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  h2 { padding: 12px 18px; border-bottom: 1px solid var(--line); font-size: 20px; }
+  h2 code { float: right; color: var(--soft); font: 16px/1.75 ui-monospace, monospace; }
+  .chat { flex: 1; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+  .chat > * { overflow-wrap: anywhere; }
+  .user { align-self: flex-end; max-width: 90%; padding: 8px 14px; border-radius: 14px; background: #e3eefa; }
+  .text { white-space: pre-line; transition: opacity 0.8s; }
+  .text.lost { opacity: 0.25; }
+  .call { display: flex; justify-content: space-between; gap: 12px; padding: 8px 12px; font-size: 18px;
+    border: 1px solid var(--line); border-radius: 8px; }
+  .call span:last-child { color: var(--soft); text-align: right; }
+  .call.done span:last-child { color: var(--good); }
+  .call.lost span:last-child { color: var(--bad); }
+  .stopped-here { display: flex; align-items: center; gap: 12px; margin: 6px 0; }
+  .stopped-here::before, .stopped-here::after { content: ""; flex: 1; border-top: 2px solid var(--ink); }
+  .stopped-here span { padding: 4px 14px; border-radius: 99px; background: var(--ink); color: #fff;
+    font-size: 17px; font-weight: 600; }
+  .label { font-size: 18px; font-weight: 600; color: var(--good); }
+  .label.lost { color: var(--bad); }
+  form { display: flex; gap: 10px; }
+  input, button { font: inherit; border-radius: 10px; }
+  input { flex: 1; min-width: 0; padding: 12px 16px; border: 1px solid var(--line); background: #fff; }
+  button { width: 116px; border: 0; background: var(--ink); color: #fff; font-weight: 600; cursor: pointer; }
+  button.stop { background: var(--bad); }
+  :focus-visible { outline: 3px solid #5eb1ef; outline-offset: 1px; }
+  nav { display: flex; gap: 18px; font-size: 17px; }
+  nav a { color: var(--soft); }
+  nav a[aria-current] { color: var(--ink); font-weight: 600; text-decoration: none; }
+  footer { color: var(--soft); font-size: 15px; text-align: center; }
+  @media (max-width: 640px) { main { grid-template: 1fr 1fr / 1fr; } }
+</style>
+<nav>
+  <a href="?example=writing">Stop while it writes</a>
+  <a href="?example=tools">Stop while tools work</a>
+  <a href="?example=approval">Write instead of approving</a>
+</nav>
+<main>
+  <section id="plain"><h2>Plain LangGraph <code>task.cancel()</code></h2><div class="chat"></div></section>
+  <section id="stoppable"><h2>With langgraph-stoppable <code>astop()</code></h2><div class="chat"></div></section>
+</main>
+<form>
+  <input aria-label="Message" autocomplete="off" autofocus>
+  <button>Send</button>
+</form>
+<footer>The model is ABOUT_THE_MODEL. The tools don't send or book anything. The agents, the stops and what is saved are real.</footer>
+<script>
+  const threadId = crypto.randomUUID();
+  const form = document.querySelector("form");
+  const [input, button] = form.elements;
+  const examples = {
+    writing: "Plan me a weekend in Lisbon.",
+    tools: "Email the plan to Ana and Sam.",
+    approval: "Book a table for Saturday night.",
+  };
+  const example = new URLSearchParams(location.search).get("example") ?? "writing";
+  input.value = examples[example] ?? "";
+  document.querySelector(`nav a[href="?example=${example}"]`)?.setAttribute("aria-current", "page");
+  // Nothing is stopped in that one
+  if (example === "approval") for (const code of document.querySelectorAll("h2 code")) code.remove();
+  const sides = ["plain", "stoppable"].map((name) => ({ name, box: document.getElementById(name), runId: null, calls: new Map() }));
+
+  function add(side, kind, content) {
+    const chat = side.box.querySelector(".chat");
+    const element = document.createElement("div");
+    element.className = kind;
+    element.textContent = content;
+    chat.append(element);
+    chat.scrollTop = chat.scrollHeight;
+    return element;
+  }
+
+  function setCall(call, state, text) {
+    call.state = state;
+    call.element.className = `call ${state}`;
+    call.element.lastChild.textContent = text;
+  }
+
+  function draw(side, event) {
+    if (event.type === "call" && !side.calls.has(event.id)) {
+      const element = add(side, "call", "");
+      element.append(document.createElement("span"), document.createElement("span"));
+      element.firstChild.textContent = event.text;
+      side.calls.set(event.id, { element });
+      setCall(side.calls.get(event.id), "working", "working…");
+    } else if (event.type === "result") {
+      const call = side.calls.get(event.id);
+      if (!event.stopped) setCall(call, "done", `✓ ${event.text}`);
+      else if (call.state === "waiting") setCall(call, "stopped", "not approved");
+      else if (call.state === "working") setCall(call, "stopped", "stopped, may have gone out");
+    } else if (event.type === "error") {
+      add(side, "label lost", `✗ ${event.text}`);
+    }
+  }
+
+  async function run(side, message) {
+    const runId = (side.runId = crypto.randomUUID());
+    side.stopped = false;
+    add(side, "user", message);
+    const reply = add(side, "text", "");
+    const response = await fetch(`/${side.name}/threads/${threadId}/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ run_id: runId, text: message }),
+    });
+    let rest = "";
+    for await (const part of response.body.pipeThrough(new TextDecoderStream())) {
+      const lines = (rest + part).split("\n");
+      rest = lines.pop();
+      for (const line of lines) {
+        const event = JSON.parse(line);
+        if (event.type === "text") reply.textContent += event.text;
+        else draw(side, event);
+      }
+      reply.parentElement.scrollTop = reply.parentElement.scrollHeight;
+    }
+    await showWhatIsSaved(side, reply);
+    if (!reply.textContent) reply.remove();
+    side.runId = null;
+  }
+
+  /** What is saved is what the model gets to read with the next message. */
+  async function showWhatIsSaved(side, reply) {
+    const saved = await (await fetch(`/${side.name}/threads/${threadId}`)).json();
+    for (const event of saved) draw(side, event);
+
+    const waiting = saved.at(-1)?.type === "waiting";
+    const results = new Set(saved.filter((event) => event.type === "result").map((event) => event.id));
+    for (const [id, call] of side.calls) {
+      if (results.has(id)) continue;
+      if (waiting) setCall(call, "waiting", "waiting for your OK");
+      else setCall(call, "lost", call.state === "done" ? "✗ result lost" : "✗ no result");
+    }
+
+    if (!side.stopped) return;
+    const last = saved.at(-1);
+    if (last?.type === "text") {
+      reply.textContent = last.text;
+      reply.after(add(side, "label", "✓ Saved up to here"));
+    } else if (last?.type === "user") {
+      reply.classList.add("lost");
+      reply.after(add(side, "label lost", "✗ Not saved. The agent never sees this."));
+    }
+  }
+
+  const working = (yes) => {
+    button.textContent = yes ? "Stop" : "Send";
+    button.classList.toggle("stop", yes);
+  };
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const running = sides.filter((side) => side.runId);
+    if (running.length) {
+      for (const side of running.filter((side) => !side.stopped)) {
+        side.stopped = true;
+        const line = document.createElement("span");
+        line.textContent = "■ You stopped it here";
+        add(side, "stopped-here", "").append(line);
+        fetch(`/${side.name}/threads/${threadId}/runs/${side.runId}/stop`, { method: "POST" });
+      }
+      return;
+    }
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    working(true);
+    await Promise.allSettled(sides.map((side) => run(side, text)));
+    working(false);
+  });
+</script>
+</html>

@@ -1,0 +1,84 @@
+---
+title: How it works
+---
+
+A stop has to do two things:
+
+1. End the current step, and keep the text up to the last token
+2. Leave the thread in a state where the next message works
+
+## A run is a series of steps
+
+A LangGraph run goes from step to step: the model replies, its tools run, the model replies again. LangGraph saves the thread **after each step**. What happens inside a step isn't saved until the step is done.
+
+```mermaid
+flowchart LR
+  model["Model replies"] -- saved --> tools["Tools run<br/><b>A stop comes in</b>"] -- saved --> again["Model replies"]
+```
+
+A stop nearly always comes in the middle of a step. If you cancel the run there, LangGraph throws that step away, and [the next message goes wrong](index.mdx#why-not-just-cancel).
+
+## A stop ends the step, and then the run
+
+This package doesn't cancel the run from outside. It wraps the model calls and the tools, and when a stop comes, it ends **those**. That completes the step early:
+
+1. The model call returns the text so far, as if that had been the whole reply.
+2. Tools that are still running are <Py>cancelled</Py><Ts>aborted</Ts>. In place of their results, the model later reads that they may or may not have taken effect.
+3. Tools that had finished keep their real results.
+4. A note at the end says that the user stopped here.
+
+For LangGraph, this was an ordinary step. It saves it, finds nothing more to do, and ends the run normally. So the stream ends by itself, and you can send the next message. [Here are the exact texts](index.mdx#what-the-model-reads-after-a-stop) that the model reads.
+
+## How a stop reaches the run
+
+In a web app, the request to stop a run can reach any server, not only the one that has the run. But all servers share the **checkpointer**, usually a database. So the stop is saved there, and the run finds it:
+
+<StopPath />
+
+1. The run is on server A, and a model or tool is working.
+2. The stop request reaches server B, which calls <Api name="astop" />. That saves a stop for the run.
+3. Server A checks the checkpointer every half second while a model or tool works. It finds the stop, and ends the step as above.
+
+If the request happens to reach server A, the run stops at once. [Persistence](guides/persistence.mdx) shows what is saved, and where.
+
+## Does a stop belong to a run or a thread?
+
+To a **run**. A thread is the whole conversation, and each message that you send starts a new run in it. So does each [human-in-the-loop](guides/human-in-the-loop.mdx) resume.
+
+So use **a new <Api name="Stop" /> for each run**, with [an id](guides/stopping.mdx#the-run-id) that you also pass to <Api name="astop" />. The stop then never carries over to the next run, and it works even if the run hasn't begun yet. Without an id, <Api name="astop" /> stops the latest run that has begun, which [can be the wrong one](guides/stopping.mdx#without-an-id).
+
+## What does this add to my app?
+
+One small **listener** for each run that's working, inside your own process. There's no extra service to deploy.
+
+<Py>
+
+| | Async graph | Sync graph |
+|---|---|---|
+| The listener | One `asyncio` task in your event loop. No thread | One thread |
+| Model and tool calls | Each in an `asyncio` task, so that a stop can cancel it | Each in a thread of its own, so that the run can continue without it |
+
+</Py>
+<Ts>
+
+It's a timer in Node's event loop. There are no worker threads and no child processes.
+
+</Ts>
+
+- **It only lives while a model or tool works.** While the agent waits for the user, nothing is running.
+- **One is enough for the whole run.** Parallel tools and subagents share it.
+- **It uses your checkpointer**, with the connections that it already has. Every half second it checks for a stop, because a checkpointer can't tell a server that something has changed. Every 2 seconds it saves that the run is still alive, so that other servers can tell [when a server has died](guides/production.mdx#after-a-crash).
+
+[What it costs](guides/persistence.mdx#what-it-costs) has the numbers, and how to check less often.
+
+## Doesn't LangGraph have `control` for this?
+
+LangGraph's <Api name="RunControl" /> is made for shutting down a server: it asks a run to end **after the current step**.
+
+| | LangGraph's `RunControl` | <Api name="Stop" /> |
+|---|---|---|
+| Ends a model or tool that's working | No, it waits for them | Yes |
+| Can be reached from another server | No, it's an object in memory | Yes, through the checkpointer |
+| Afterwards | The run is paused, and meant to continue later | The turn is over, and the next message can come |
+
+<Api name="Stop" /> **is** a <Api name="RunControl" />, with these added. That's why you pass it as `control` too: LangGraph hands that to every node, tool and subgraph, so all of them see the same stop.

@@ -1,0 +1,324 @@
+---
+title: Human-in-the-Loop (HITL)
+---
+
+A tool can pause and wait for the user, for example to approve a payment. This package makes sure that each decision reaches the tool it was meant for, and that you can still stop the run or write something else.
+
+A tool waits for the user with LangGraph's <Py>[`interrupt`](https://reference.langchain.com/python/langgraph/types/interrupt)</Py><Ts>[`interrupt`](https://reference.langchain.com/javascript/langchain-langgraph/index/interrupt)</Ts>:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langchain_core.tools import tool
+from langgraph.types import interrupt
+
+@tool
+async def pay(amount: int) -> str:
+    """Pay an invoice."""
+    if interrupt({"message": f"Pay {amount}?"}) != "yes":
+        return "The user said no."
+    return f"Paid {amount}."
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { tool } from "@langchain/core/tools";
+import { interrupt } from "@langchain/langgraph";
+import { z } from "zod";
+
+export const pay = tool(
+  async ({ amount }) => {
+    if (interrupt({ message: `Pay ${amount}?` }) !== "yes") return "The user said no.";
+    return `Paid ${amount}.`;
+  },
+  { name: "pay", description: "Pay an invoice.", schema: z.object({ amount: z.number() }) },
+);
+```
+
+</TabItem>
+</Tabs>
+
+The stream then ends, and the graph waits. Continuing takes two steps:
+
+1. <Py>[`aopen_interrupts`](../reference/python.md#aopen_interrupts)</Py><Ts>[`openInterrupts`](../reference/typescript/index.md#openinterrupts)</Ts> returns what the tools are waiting for: an `id`, and as `value` what the tool passed to <Py>[`interrupt`](https://reference.langchain.com/python/langgraph/types/interrupt)</Py><Ts>[`interrupt`](https://reference.langchain.com/javascript/langchain-langgraph/index/interrupt)</Ts>.
+2. <Py>[`aresume`](../reference/python.md#aresume)</Py><Ts>[`resume`](../reference/typescript/index.md#resume)</Ts> takes the user's decision for each `id`, and returns the input for the next run.
+
+In a terminal, that's one function:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph.state import CompiledStateGraph
+
+from langgraph_stoppable import Stop, aopen_interrupts, aresume
+
+async def ask_and_resume(agent: CompiledStateGraph, config: RunnableConfig, run_id: str) -> None:
+    decisions = {}
+    for pending in await aopen_interrupts(agent, config):
+        decisions[pending.id] = input(f"{pending.value['message']} (yes or no) ")
+    if not decisions:
+        return  # no tool is waiting
+    command = await aresume(agent, decisions, config)
+    async for token, _ in agent.astream(command, config, control=Stop(run_id=run_id), stream_mode="messages"):
+        print(token.text, end="")
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { createInterface } from "node:readline/promises";
+import type { RunnableConfig } from "@langchain/core/runnables";
+import type { ReactAgent } from "langchain";
+import { openInterrupts, resume, Stop } from "langgraph-stoppable";
+
+type Approval = { message: string };
+
+export async function askAndResume(agent: ReactAgent, config: RunnableConfig, runId: string) {
+  const terminal = createInterface(process.stdin, process.stdout);
+  const decisions: Record<string, string> = {};
+  for (const pending of await openInterrupts<Approval>(agent, config)) {
+    decisions[pending.id] = await terminal.question(`${pending.value.message} (yes or no) `);
+  }
+  terminal.close();
+  if (!Object.keys(decisions).length) return; // no tool is waiting
+  const command = await resume(agent, decisions, config);
+  const options = { ...config, control: new Stop({ runId }), streamMode: "messages" as const };
+  for await (const [token] of await agent.stream(command, options)) process.stdout.write(token.text);
+}
+```
+
+</TabItem>
+</Tabs>
+
+## With LangChain's middleware
+
+<Py>[`HumanInTheLoopMiddleware`](https://reference.langchain.com/python/langchain/agents/middleware/human_in_the_loop/HumanInTheLoopMiddleware)</Py><Ts>[`humanInTheLoopMiddleware`](https://reference.langchain.com/javascript/langchain/index/humanInTheLoopMiddleware)</Ts> asks for you, before a tool runs. Its `value` lists all tool calls that need a decision, and the resume value has one decision for each, in the same order:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langchain.agents.middleware.human_in_the_loop import Decision, HITLResponse
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph.state import CompiledStateGraph
+
+from langgraph_stoppable import aopen_interrupts
+
+async def ask_about_tool_calls(agent: CompiledStateGraph, config: RunnableConfig) -> dict[str, HITLResponse]:
+    """The decision for each id, as `aresume` takes them."""
+    decisions: dict[str, HITLResponse] = {}
+    for pending in await aopen_interrupts(agent, config):
+        answers: list[Decision] = []
+        for action in pending.value["action_requests"]:
+            answer = input(f"Run {action['name']} with {action['args']}? (yes or no) ")
+            answers.append({"type": "approve"} if answer == "yes" else {"type": "reject"})
+        decisions[pending.id] = {"decisions": answers}  # one for each action, in the same order
+    return decisions
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { createInterface } from "node:readline/promises";
+import type { RunnableConfig } from "@langchain/core/runnables";
+import type { HITLRequest, ReactAgent } from "langchain";
+import { openInterrupts } from "langgraph-stoppable";
+
+type Answer = { type: "approve" | "reject" };
+
+/** The decision for each id, as `resume` takes them. */
+export async function askAboutToolCalls(agent: ReactAgent, config: RunnableConfig) {
+  const terminal = createInterface(process.stdin, process.stdout);
+  const decisions: Record<string, { decisions: Answer[] }> = {};
+  for (const pending of await openInterrupts<HITLRequest>(agent, config)) {
+    const answers: Answer[] = [];
+    for (const action of pending.value.actionRequests) {
+      const answer = await terminal.question(`Run ${action.name} with ${JSON.stringify(action.args)}? (yes or no) `);
+      answers.push({ type: answer === "yes" ? "approve" : "reject" });
+    }
+    decisions[pending.id] = { decisions: answers }; // one for each action, in the same order
+  }
+  terminal.close();
+  return decisions;
+}
+```
+
+</TabItem>
+</Tabs>
+
+Give what this returns to <Py>[`aresume`](../reference/python.md#aresume)</Py><Ts>[`resume`](../reference/typescript/index.md#resume)</Ts>, as in the terminal example.
+
+With <Py>`interrupt_mode="per_call"`</Py><Ts>`interruptMode: "per_call"`</Ts>, each tool call has an interrupt of its own. The call's `name` and `args` are then directly in `value`, and the resume value is one decision, such as <Py>`{"type": "approve"}`</Py><Ts>`{ type: "approve" }`</Ts>.
+
+## In a web app
+
+There, the two steps are two requests:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+import asyncio
+from weakref import WeakValueDictionary
+
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph.state import CompiledStateGraph
+
+from langgraph_stoppable import NotWaiting, Stop, aopen_interrupts, aresume
+
+async def get_approvals(agent: CompiledStateGraph, config: RunnableConfig) -> list[dict[str, str]]:
+    """First request: what should the page ask? Empty if no tool is waiting."""
+    return [
+        {"id": pending.id, "message": pending.value["message"]} for pending in await aopen_interrupts(agent, config)
+    ]
+
+
+# One lock for each thread. With more than one server, it has to be in Redis or your database
+locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+async def decide(
+    agent: CompiledStateGraph, config: RunnableConfig, approval_id: str, decision: str, run_id: str
+) -> bool:
+    """Second request: the user decided. `approval_id` is one of the ids from the first, and `run_id` a new one."""
+    async with locks.setdefault(config["configurable"]["thread_id"], asyncio.Lock()):
+        try:
+            command = await aresume(agent, {approval_id: decision}, config)
+        except NotWaiting:
+            return False  # somebody has decided already, or the conversation went on
+        async for _ in agent.astream(command, config, control=Stop(run_id=run_id), stream_mode="messages"):
+            ...  # show it on the page, in the same way as your other runs
+    return True
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import type { RunnableConfig } from "@langchain/core/runnables";
+import type { ReactAgent } from "langchain";
+import { NotWaiting, openInterrupts, resume, Stop } from "langgraph-stoppable";
+
+type Approval = { message: string };
+
+/** First request: what should the page ask? Empty if no tool is waiting. */
+export async function getApprovals(agent: ReactAgent, config: RunnableConfig) {
+  const open = await openInterrupts<Approval>(agent, config);
+  return open.map(({ id, value }) => ({ id, message: value.message }));
+}
+
+/** Second request: the user decided. `approvalId` is one of the ids from the first, and `runId` a new one. */
+export function decide(agent: ReactAgent, config: RunnableConfig, approvalId: string, decision: string, runId: string) {
+  return alone(config.configurable?.thread_id, async () => {
+    try {
+      const command = await resume(agent, { [approvalId]: decision }, config);
+      const options = { ...config, control: new Stop({ runId }), streamMode: "messages" as const };
+      for await (const _ of await agent.stream(command, options)); // show it on the page, in the same way as your other runs
+      return true;
+    } catch (error) {
+      if (error instanceof NotWaiting) return false; // somebody has decided already, or the conversation went on
+      throw error;
+    }
+  });
+}
+
+/** One at a time for each thread. With more than one server, this has to be a lock in Redis or your database. */
+export const busy = new Map<string, Promise<unknown>>();
+
+async function alone<T>(threadId: string, work: () => Promise<T>): Promise<T> {
+  const before = busy.get(threadId);
+  const mine = Promise.resolve(before?.catch(() => {})).then(work);
+  busy.set(threadId, mine);
+  try {
+    return await mine;
+  } finally {
+    if (busy.get(threadId) === mine) busy.delete(threadId);
+  }
+}
+```
+
+</TabItem>
+</Tabs>
+
+- **Hold the lock around <Py>[`aresume`](../reference/python.md#aresume)</Py><Ts>[`resume`](../reference/typescript/index.md#resume)</Ts> and the run.** Two decisions at once would be two runs at once, [which LangGraph can't handle](production.mdx#one-run-at-a-time).
+- **You can resume only some of the interrupts.** The others are open again when that run ends, with the same ids.
+- **If the user writes something instead,** send it as the next message. That closes the open interrupts, and the model reads that the tools may or may not have taken effect.
+
+Here is that last case with and without this package, with a fake model and scripted replies:
+
+![The user writes something else instead of approving a booking. Plain LangGraph gets no reply. With langgraph-stoppable, the agent asks to approve the new booking.](/examples/approval.png)
+
+## Why not resume with a plain `Command`?
+
+<Py>[`Command`](https://reference.langchain.com/python/langgraph/types/Command)</Py><Ts>[`Command`](https://reference.langchain.com/javascript/langchain-langgraph/index/Command)</Ts> with `resume: "yes"` works until something is out of step. LangGraph takes a plain resume value for whatever is asked **now**:
+
+- Someone says yes to an old message on their screen, and approves a new payment that they never saw.
+- The same yes is sent twice, and the second one goes to the next interrupt.
+
+<Py>[`aresume`](../reference/python.md#aresume)</Py><Ts>[`resume`](../reference/typescript/index.md#resume)</Ts> takes the id of the interrupt, and fails with <Py>[`NotWaiting`](../reference/python.md#notwaiting)</Py><Ts>[`NotWaiting`](../reference/typescript/index.md#notwaiting)</Ts> if that one isn't open any more. If two decisions for it arrive at the same moment, only one counts, also on two servers.
+
+It also saves the decision before the tool runs, so it isn't lost if the server dies. [After a crash](production.mdx#after-a-crash) shows how to continue with it.
+
+## Several tools in one task
+
+This only matters in a custom graph. If several tools run in one task, LangGraph matches resume values by the order in which the tools interrupt. That order can change, so a yes for one tool can go to another. <Py>[`aresume`](../reference/python.md#aresume)</Py><Ts>[`resume`](../reference/typescript/index.md#resume)</Ts> fails with <Py>[`SharedTask`](../reference/python.md#sharedtask)</Py><Ts>[`SharedTask`](../reference/typescript/index.md#sharedtask)</Ts> when that could happen, except in [cases that it can't see](custom-graphs.mdx#tools-inside-a-node-that-you-wrote).
+
+To avoid it, [send each tool call to a task of its own](custom-graphs.mdx#one-task-for-each-call).
+
+If your tools always interrupt in the same order, <Py>`allow_shared_task=True`</Py><Ts>`allowSharedTask: true`</Ts> turns the check off.
+
+## A safety net for what can't be undone
+
+For payments and the like, let the tool check what was approved. Your UI then sends back what the user saw, and not only a yes. If that ends up at the wrong tool, it does nothing:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langchain_core.tools import tool
+from langgraph.types import interrupt
+
+@tool
+async def transfer(to: str, amount: int) -> str:
+    """Send money."""
+    payment = {"to": to, "amount": amount}
+    if interrupt(payment) != {"approved": payment}:  # your UI sends back what the user saw
+        return "The user didn't approve this."
+    return f"Sent {amount} to {to}."
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { tool } from "@langchain/core/tools";
+import { interrupt } from "@langchain/langgraph";
+import { z } from "zod";
+
+export const transfer = tool(
+  async ({ to, amount }) => {
+    const { approved } = interrupt({ to, amount }); // your UI sends back what the user saw
+    if (approved?.to !== to || approved?.amount !== amount) return "The user didn't approve this.";
+    return `Sent ${amount} to ${to}.`;
+  },
+  { name: "transfer", description: "Send money.", schema: z.object({ to: z.string(), amount: z.number() }) },
+);
+```
+
+</TabItem>
+</Tabs>
+
+The resume value is <Py>`{"approved": payment}`</Py><Ts>`{ approved: payment }`</Ts> here, where `payment` is the `value` of the interrupt. This only prevents a wrong yes. It doesn't keep a tool from [running twice](production.mdx#make-a-tool-safe-to-run-twice).
+
+## Stops and interrupts
+
+If the user stops while tools still work beside one that interrupts, the interrupt is usually taken back, and the model reads that the tool was waiting for approval. It stays open if the stop comes just as LangGraph saves it, or if the other tool only started after the first one had asked.
+
+So **always look for open interrupts after a stream has ended**, also after a stop. The user can still decide, or write something else. If a run is already waiting, there's nothing left to stop.

@@ -1,0 +1,166 @@
+---
+title: Custom LangGraph graphs
+---
+
+A graph that you built with <Py>[`StateGraph`](https://reference.langchain.com/python/langgraph/graph/state/StateGraph)</Py><Ts>[`StateGraph`](https://reference.langchain.com/javascript/langchain-langgraph/index/StateGraph)</Ts> has no middleware. Instead, the model call goes through <Py>[`areply`](../reference/python.md#areply)</Py><Ts>[`reply`](../reference/typescript/index.md#reply)</Ts>, and the tools go through <Py>[`atool_call`](../reference/python.md#atool_call)</Py><Ts>[`stoppableTools`](../reference/typescript/index.md#stoppabletools)</Ts>:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
+from langgraph.constants import END, START
+from langgraph.graph import MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
+from langgraph.types import Send
+
+from langgraph_stoppable import areply, atool_call
+
+with_tools = model.bind_tools(tools)
+
+async def call_model(messages: list[BaseMessage]) -> AIMessage:
+    return await with_tools.ainvoke([SystemMessage("You are a helpful assistant."), *messages])
+
+async def llm(state: MessagesState):
+    # without this package: [await call_model(state["messages"])]
+    return {"messages": await areply(call_model, state["messages"], saver=saver)}
+
+def route(state: MessagesState):
+    calls = getattr(state["messages"][-1], "tool_calls", [])
+    return [Send("tools", [call]) for call in calls] or END
+
+graph = StateGraph(MessagesState)
+graph.add_node("llm", llm)
+graph.add_node("tools", ToolNode(tools, awrap_tool_call=atool_call))
+graph.add_edge(START, "llm")
+graph.add_conditional_edges("llm", route, ["tools", END])
+graph.add_edge("tools", "llm")
+agent = graph.compile(checkpointer=saver)
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { AIMessage } from "@langchain/core/messages";
+import { END, MessagesAnnotation, Send, START, StateGraph } from "@langchain/langgraph";
+import { ToolNode } from "@langchain/langgraph/prebuilt";
+import { reply, stoppableTools } from "langgraph-stoppable";
+
+type State = typeof MessagesAnnotation.State;
+
+const withTools = model.bindTools(tools);
+const system = { role: "system", content: "You are a helpful assistant." };
+
+const llm = async (state: State) => ({
+  // without this package: [await withTools.invoke([system, ...state.messages])]
+  messages: await reply(
+    (messages, config) => withTools.invoke([system, ...messages], config), // this config, not the one of the node
+    state.messages,
+    { checkpointer },
+  ),
+});
+
+const route = (state: State) => {
+  const last = state.messages.at(-1);
+  const calls = AIMessage.isInstance(last) ? (last.tool_calls ?? []) : [];
+  return calls.length ? calls.map((call) => new Send("tools", { ...state, lg_tool_call: call })) : END;
+};
+
+const agent = new StateGraph(MessagesAnnotation)
+  .addNode("llm", llm)
+  .addNode("tools", new ToolNode(stoppableTools(tools)))
+  .addEdge(START, "llm")
+  .addConditionalEdges("llm", route, ["tools", END])
+  .addEdge("tools", "llm")
+  .compile({ checkpointer });
+```
+
+</TabItem>
+</Tabs>
+
+Run it with a <Py>[`Stop`](../reference/python.md#stop)</Py><Ts>[`Stop`](../reference/typescript/index.md#stop-1)</Ts> as `control`, [as with an agent](../getting-started.mdx#stop-an-agent-and-send-the-next-message).
+
+<Py>[`areply`](../reference/python.md#areply)</Py><Ts>[`reply`](../reference/typescript/index.md#reply)</Ts> repairs the conversation if an earlier run broke off, and then calls the model. After a stop, it returns the text so far without tool calls, so your routing ends the turn as usual. Two rules come with that:
+
+- **Pass the messages of the state as they are.** A repair saves the whole list again. So if you trim it or add a system message, do that inside the function that calls the model, as with the system message in the example.
+- **Clean text after <Py>[`areply`](../reference/python.md#areply)</Py><Ts>[`reply`](../reference/typescript/index.md#reply)</Ts>, not before.** After a stop, the text so far comes straight from the model.
+
+<Ts>**Give the model the config that [`reply`](../reference/typescript/index.md#reply) hands over**, as in the example, and not the one of your node. Otherwise a stop doesn't reach the model.</Ts>
+
+The messages must use LangGraph's <Py>[`add_messages`](https://reference.langchain.com/python/langgraph/graph/message/add_messages)</Py><Ts>[`messagesStateReducer`](https://reference.langchain.com/javascript/langchain-langgraph/index/messagesStateReducer)</Ts>. If they aren't under `messages` in your state, pass <Py>`messages_key`</Py><Ts>`messagesKey`</Ts>.
+
+<Py>In a sync graph, use [`reply`](../reference/python.md#reply) and [`tool_call`](../reference/python.md#tool_call) in the same places: `reply(model.invoke, ...)` and `ToolNode(tools, wrap_tool_call=tool_call)`.</Py>
+
+## One task for each call
+
+The example sends each tool call to a task of its own, with <Py>[`Send`](https://reference.langchain.com/python/langgraph/types/Send)</Py><Ts>[`Send`](https://reference.langchain.com/javascript/langchain-langgraph/index/Send)</Ts>. You need this if any of your tools ask the user. Otherwise [an approval can reach the wrong tool](human-in-the-loop.mdx#several-tools-in-one-task), and <Py>[`aresume`](../reference/python.md#aresume)</Py><Ts>[`resume`](../reference/typescript/index.md#resume)</Ts> refuses. Without such tools, LangGraph's own <Py>[`tools_condition`](https://reference.langchain.com/python/langgraph.prebuilt/prebuilt/tool_node/tools_condition)</Py><Ts>[`toolsCondition`](https://reference.langchain.com/javascript/langchain-langgraph/prebuilt/toolsCondition)</Ts> is fine.
+
+### Tools inside a node that you wrote
+
+<Py>[`aresume`](../reference/python.md#aresume)</Py><Ts>[`resume`](../reference/typescript/index.md#resume)</Ts> can't look into a function that you wrote as a node. If tools interrupt in there, make sure that each has a task of its own:
+
+| In your node | Safe? | |
+|---|---|---|
+| You call an agent from <Py>[`create_agent`](https://reference.langchain.com/python/langchain/agents/factory/create_agent)</Py><Ts>[`createAgent`](https://reference.langchain.com/javascript/langchain/index/createAgent)</Ts> | Yes | It gives each call its own task |
+| You call a graph that [uses `Send`](#one-task-for-each-call) | Yes | |
+| You call a graph that doesn't use `Send` | **No** | Use `Send` in it. Or add that graph itself as the node, and <Py>[`aresume`](../reference/python.md#aresume)</Py><Ts>[`resume`](../reference/typescript/index.md#resume)</Ts> refuses when it isn't safe |
+| You run several tools that interrupt, at once | **No** | Give them to a <Py>[`ToolNode`](https://reference.langchain.com/python/langgraph.prebuilt/prebuilt/tool_node/ToolNode)</Py><Ts>[`ToolNode`](https://reference.langchain.com/javascript/langchain-langgraph/prebuilt/ToolNode)</Ts>, one per `Send` |
+| You run them one after the other | **No** | LangGraph runs the whole node again after each resume. The first tool would pay twice |
+| You interrupt once for all of it, before you do anything | Yes | For example "Which of these should I pay?" |
+
+## Your own nodes
+
+After a stop, your other nodes still run, so that the graph can finish and save its state. In nodes that are slow, change something or ask the user, check <Py>[`stopped`](../reference/python.md#stopped)</Py><Ts>[`stopped`](../reference/typescript/index.md#stopped)</Ts> first:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langchain_core.messages import BaseMessage
+from langgraph.graph import MessagesState
+
+from langgraph_stoppable import stopped
+
+async def email_reply(state: MessagesState) -> dict[str, list[BaseMessage]]:
+    if not stopped():  # don't send half a reply
+        await send_email(state["messages"][-1].text)  # your own code
+    return {}
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { stopped } from "langgraph-stoppable";
+
+type State = typeof MessagesAnnotation.State;
+
+export async function emailReply(state: State) {
+  const last = state.messages.at(-1);
+  if (last && !stopped()) await sendEmail(last.text); // your own code. After a stop, this would be half a message
+  return {};
+}
+```
+
+</TabItem>
+</Tabs>
+
+## Subgraphs
+
+They need nothing extra. But LangGraph gives a subgraph's messages to the parent only when the subgraph ends. After a stop, it ends normally. If the run crashes, or the user writes something while the subgraph waits at an interrupt, everything it did in that turn is gone from the conversation.
+
+## The smaller pieces
+
+If <Py>[`areply`](../reference/python.md#areply)</Py><Ts>[`reply`](../reference/typescript/index.md#reply)</Ts> doesn't fit, build your own node:
+
+| | |
+|---|---|
+| <Py>[`amodel_call`](../reference/python.md#amodel_call)</Py><Ts>[`modelCall`](../reference/typescript/index.md#modelcall)</Ts> | Runs a model. Returns <Py>[`CutOff`](../reference/python.md#cutoff)</Py><Ts>[`CutOff`](../reference/typescript/index.md#cutoff)</Ts> after a stop |
+| <Py>[`atool_call`](../reference/python.md#atool_call)</Py><Ts>[`toolCall`](../reference/typescript/index.md#toolcall)</Ts> | Runs a tool<Ts>, in a tool node that you wrote yourself</Ts> |
+| <Py>[`arepair`](../reference/python.md#arepair)</Py><Ts>[`repair`](../reference/typescript/index.md#repair)</Ts> | Gives every tool call its result |
+| <Py>[`note`](../reference/python.md#note)</Py><Ts>[`note`](../reference/typescript/index.md#note)</Ts> | The note, if the user stopped and this run doesn't have it yet |
+| <Py>[`stopped`](../reference/python.md#stopped)</Py><Ts>[`stopped`](../reference/typescript/index.md#stopped)</Ts> | Whether the user stopped this run |
+| <Py>[`current_stop`](../reference/python.md#current_stop)</Py><Ts>[`currentStop`](../reference/typescript/index.md#currentstop)</Ts> | The <Py>[`Stop`](../reference/python.md#stop)</Py><Ts>[`Stop`](../reference/typescript/index.md#stop-1)</Ts> itself |
+
+<Py>Those with an `a` in front are for async graphs. Sync graphs have the same ones without it.</Py>

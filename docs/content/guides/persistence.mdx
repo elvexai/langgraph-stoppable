@@ -1,0 +1,172 @@
+---
+title: Persistence
+---
+
+This package saves stops in the [checkpointer](https://docs.langchain.com/oss/python/langgraph/persistence) that your graph already uses. There's nothing to set up: no Redis, no tables and no settings.
+
+## Which checkpointer
+
+For a stop to reach a run on another server, both servers need the same checkpointer:
+
+| Checkpointer | A stop reaches | After a restart |
+|---|---|---|
+| <Py>`InMemorySaver`</Py><Ts>`MemorySaver`</Ts> | Runs in the same process | Everything is gone |
+| One that all your servers share, such as Postgres | Runs on every server | Stops and human-in-the-loop decisions are still there |
+| None | Only a <Api name="Stop" /> that you have at hand | Nothing was saved |
+
+## What it costs
+
+While a model or tool works, the run checks for a stop every half second, and saves every 2 seconds that it is still alive (a heartbeat). We measured this <Ts>with the Python package and </Ts><Py>with </Py>Postgres on the same computer, so add the time that your network and disk take:
+
+- **One check or one heartbeat** takes 0.1 to 0.2 ms, also with 300,000 other runs in the table.
+- **Each model or tool call** waits for the database twice, about 0.7 ms in total. With a network that takes 5 ms there and back, it was about 12 ms.
+- **1,000 runs at the same time** took a third of one processor core in Postgres.
+
+<Py>`Stop(check_every=2)`</Py><Ts>`new Stop({ checkEvery: 2000 })`</Ts> changes how often a run checks, in <Py>seconds</Py><Ts>milliseconds</Ts>:
+
+| <Py>`check_every`</Py><Ts>`checkEvery`</Ts> | From the stop to the end of the run | The slowest of 40 |
+|---|---|---|
+| <Py>`0.1`</Py><Ts>`100`</Ts> | 0.06 s | 0.13 s |
+| <Py>`0.5`</Py><Ts>`500`</Ts>, if you don't change it | 0.3 s | 0.5 s |
+| <Py>`2`</Py><Ts>`2000`</Ts> | 0.9 s | 2 s |
+
+Use a longer interval if one process has many hundreds of runs at the same time. With 1,000 runs and 10 connections, checks had to wait about 80 ms for a free connection, and so does LangGraph itself then. With 2 seconds, they didn't.
+
+### Turn it off
+
+With <Py>`Stop(check_every=None)`</Py><Ts>`new Stop({ checkEvery: null })`</Ts>, the run doesn't look for stops and saves nothing about itself. You can then only stop it by calling `stop()` on that object, in the process that has the run, and a second run in the same thread is no longer [refused](production.mdx#one-run-at-a-time).
+
+There is one exception: before a tool in [`never_rerun`](production.mdx#tools-that-you-cant-change) starts, the run saves that. Else nobody would know after a crash that the tool may have worked.
+
+## When something breaks
+
+- **A run can't reach the checkpointer for a while.** It continues as long as LangGraph itself doesn't need the checkpointer, and a stop arrives once the connection is back. You see [a warning in the log](logging.mdx#warning).
+- **<Api name="astop" /> can't reach the checkpointer.** It raises the checkpointer's error, and the stop may not have been saved. Let the client try again. Stopping twice does no harm.
+- **The server dies.** See [After a crash](production.mdx#after-a-crash).
+
+## `durability="exit"`
+
+With [`"exit"`](https://docs.langchain.com/oss/python/langgraph/persistence#durability-modes), LangGraph writes your messages and state once, when the run ends. **Our one small row is still written during the run**, or another server couldn't find the run to stop it.
+
+If the server dies during the run, everything since the user's last message is lost, that message included. So don't use `"exit"` if you want to [continue after a crash](production.mdx#after-a-crash).
+
+## Your own checkpointer
+
+If you use one of LangGraph's checkpointers as it is, skip this.
+
+- **If you added something to one of them,** such as a line in your log for each checkpoint, it now also happens for our rows, every 2 seconds. Skip it if the `checkpoint_ns` starts with `__stoppable__`. The row itself still has to be saved, or a stop can't reach the run.
+- **If you wrote the storage yourself,** saving a checkpoint with an id that is already there has to replace the old one, as in LangGraph's own checkpointers.
+
+## Shallow checkpointers
+
+<Ts>
+
+LangGraph.js has none for Postgres. If you use one from somewhere else, two things go wrong, also without this package: deepagents loses all messages, and a cancelled run can lose results of tools that had finished.
+
+</Ts>
+<Py>
+
+They keep only the latest checkpoint of a thread. LangGraph calls its `ShallowPostgresSaver` and `AsyncShallowPostgresSaver` deprecated, and recommends the normal ones with `durability="exit"`. If you have a shallow one, you can keep it:
+
+- **Use `durability="sync"` or `"exit"`**, and not LangGraph's default, `"async"`. With that one, an interrupt can get lost, also without this package.
+- **Don't use them with deepagents.** It needs the older checkpoints, and loses all messages without them, also without this package.
+- **A run that is cancelled or dies can lose results of tools that had finished**, with `"sync"`. The conversation stays valid, but the model reads that the tool may or may not have taken effect. A normal stop keeps the results.
+
+</Py>
+
+## What we save
+
+You don't need to know this to use the package. We add **rows of our own** to two of LangGraph's tables, and never change or delete one of LangGraph's:
+
+| We save | Table | You can tell it by |
+|---|---|---|
+| **A run** | `checkpoints` | `checkpoint_ns` is `__stoppable__` |
+| **A stop** | `checkpoint_writes` | `task_id` is `__stoppable_stop__` |
+| **A human-in-the-loop resume value** | `checkpoint_writes` | `task_id` starts with `__stoppable_resume__` |
+
+The samples are from a real thread in Postgres, with shortened ids. **What we put in a row is highlighted.** The other lines are what LangGraph expects in every row. They go when you delete the thread with <Py>`adelete_thread`</Py><Ts>`deleteThread`</Ts>, and LangGraph doesn't show them in its history.
+
+### A run
+
+One row of about 500 bytes for each run, however long it is. We update it before and after each model and tool call, and every 2 seconds during it. <Api name="astop" /> finds the run by it, and a second run in the same thread is [refused](production.mdx#one-run-at-a-time).
+
+```json title="checkpoints" {3,15-18}
+{
+  "thread_id": "thread-1",
+  "checkpoint_ns": "__stoppable__",
+  "checkpoint_id": "1f201902-71fe…",
+  "parent_checkpoint_id": null,
+  "type": null,
+  "checkpoint": {
+    "id": "1f201902-71fe…"
+    // and LangGraph's other fields
+  },
+  "metadata": {
+    "step": 0,
+    "source": "update",
+    "parents": {},
+    "stoppable_beat": 3,
+    "stoppable_step": "1f201902-6fd3…",
+    "stoppable_start": "1f201902-6e0b…",
+    "stoppable_working": false
+  }
+}
+```
+
+- `stoppable_working` is `true` while a model or tool works.
+- `stoppable_run_id` is there too, if you gave the run [an id](stopping.mdx#the-run-id).
+- `stoppable_beat` goes up with each save, so that other servers see that the run is still alive.
+- `stoppable_start` is the checkpoint that the run started from. <Api name="astop" /> needs it to [wait for the end](stopping.mdx#wait-until-the-run-has-ended).
+- `stoppable_step` is the checkpoint that the last model or tool started from. After a crash, it shows whether the tools of a step had started, for [`never_rerun`](production.mdx#tools-that-you-cant-change).
+
+### A stop
+
+<Api name="astop" /> saves it, and the run finds it at its next check. If the server has died, <Api name="carry_on" /> finds it. It has the `checkpoint_id` of the run above, so it can't stop any other:
+
+```json title="checkpoint_writes" {3,5,8,10}
+{
+  "thread_id": "thread-1",
+  "checkpoint_ns": "__stoppable__",
+  "checkpoint_id": "1f201902-71fe…",
+  "task_id": "__stoppable_stop__",
+  "task_path": "",
+  "idx": 0,
+  "channel": "__stoppable_stop__",
+  "type": "msgpack",
+  "blob": true
+}
+```
+
+If the run with [that id](stopping.mdx#the-run-id) hasn't begun yet, or the next one already has, we add a row to `checkpoints` instead, with a `checkpoint_ns` of `__stoppable__:` and the id. A run looks for it when it begins.
+
+### A human-in-the-loop resume value
+
+<Api name="resume" /> saves what the user decided before the graph resumes. So [each interrupt is resumed only once](human-in-the-loop.mdx#why-not-resume-with-a-plain-command), and the decision isn't lost in a crash. It has the `checkpoint_id` of the graph that was interrupted:
+
+```json title="checkpoint_writes" {5,8,10,11,12,13,14}
+{
+  "thread_id": "thread-1",
+  "checkpoint_ns": "",
+  "checkpoint_id": "1f201902-71eb…",
+  "task_id": "__stoppable_resume__9a50dd74…",
+  "task_path": "",
+  "idx": 0,
+  "channel": "__stoppable_resume__",
+  "type": "msgpack",
+  "blob": {
+    "id": "9a50dd74…",
+    "value": { "decisions": [{ "type": "approve" }] },
+    "by": "eaed4403…"
+  }
+}
+```
+
+`id` is the id of the interrupt, and `by` is different for each call of <Api name="resume" />, so that only the first one counts. In the table, the `blob` is binary: `msgpack` from Python, and `json` from TypeScript.
+
+### Look at your own rows
+
+```sql
+SELECT checkpoint_id, metadata FROM checkpoints
+WHERE thread_id = 'thread-1' AND checkpoint_ns = '__stoppable__'
+ORDER BY checkpoint_id;
+```

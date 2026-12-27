@@ -1,0 +1,429 @@
+---
+title: Running in production
+---
+
+## A web server
+
+One endpoint starts a run and streams the reply, and another one stops it:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+import asyncio
+from collections.abc import AsyncIterator
+
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from langchain_core.messages import AIMessageChunk
+from langgraph.graph.state import CompiledStateGraph
+from pydantic import BaseModel
+
+from langgraph_stoppable import Stop, astop
+
+class Message(BaseModel):
+    run_id: str  # the page makes this up, a new one for each message
+    text: str
+
+
+def create_app(agent: CompiledStateGraph) -> FastAPI:
+    app = FastAPI()
+    runs: set[asyncio.Task[None]] = set()  # asyncio can drop a task that nobody holds on to
+
+    async def run(thread_id: str, message: Message, tokens: asyncio.Queue[str | None]) -> None:
+        try:
+            async for token, _ in agent.astream(
+                {"messages": [("user", message.text)]},
+                {"configurable": {"thread_id": thread_id}},
+                control=Stop(run_id=message.run_id),
+                stream_mode="messages",
+            ):
+                if isinstance(token, AIMessageChunk):  # only what the model writes
+                    tokens.put_nowait(token.text)
+        finally:
+            tokens.put_nowait(None)  # the end
+
+    @app.post("/threads/{thread_id}/messages")
+    async def send(thread_id: str, message: Message) -> StreamingResponse:
+        tokens: asyncio.Queue[str | None] = asyncio.Queue()
+        task = asyncio.create_task(run(thread_id, message, tokens))
+        runs.add(task)
+        task.add_done_callback(runs.discard)
+
+        async def reply() -> AsyncIterator[str]:  # if the page is closed, only this ends, and not the run
+            while (text := await tokens.get()) is not None:
+                yield text
+            await task  # raises if the run failed
+
+        return StreamingResponse(reply(), media_type="text/plain")
+
+    @app.post("/threads/{thread_id}/runs/{run_id}/stop")
+    async def stop(thread_id: str, run_id: str) -> None:
+        await astop(agent, {"configurable": {"thread_id": thread_id}}, run_id=run_id)
+
+    return app
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { AIMessageChunk } from "@langchain/core/messages";
+import type { ReactAgent } from "langchain";
+import { Stop, stop } from "langgraph-stoppable";
+
+/** POST /threads/:threadId/messages. The page makes up `runId`, a new one for each message. */
+export async function send(agent: ReactAgent, threadId: string, request: Request): Promise<Response> {
+  const { runId, text } = (await request.json()) as { runId: string; text: string };
+  const options = {
+    configurable: { thread_id: threadId },
+    control: new Stop({ runId }),
+    streamMode: "messages" as const,
+  };
+  let open = true;
+  const reply = new ReadableStream<string>({
+    async start(controller) {
+      try {
+        const stream = await agent.stream({ messages: [{ role: "user", content: text }] }, options);
+        for await (const [token] of stream) {
+          if (open && AIMessageChunk.isInstance(token)) controller.enqueue(token.text); // only what the model writes
+        }
+        if (open) controller.close();
+      } catch (error) {
+        if (!open) throw error;
+        controller.error(error);
+      }
+    },
+    cancel() {
+      open = false; // the page was closed. The run goes on
+    },
+  });
+  return new Response(reply.pipeThrough(new TextEncoderStream()));
+}
+
+/** POST /threads/:threadId/runs/:runId/stop */
+export async function stopRun(agent: ReactAgent, threadId: string, runId: string): Promise<Response> {
+  await stop(agent, { configurable: { thread_id: threadId } }, { runId });
+  return new Response();
+}
+```
+
+</TabItem>
+</Tabs>
+
+<Py>It uses [FastAPI](https://fastapi.tiangolo.com).</Py><Ts>The functions take and return the web's standard `Request` and `Response`, so you can call them from the routes of most frameworks.</Ts> Before you use this, check that the user may write in this thread, and that [no other run works in it](#one-run-at-a-time). If your tools ask for approval, look for [open interrupts](human-in-the-loop.mdx#in-a-web-app) when the reply has ended.
+
+### When people close the page
+
+That isn't a stop. Many web frameworks cancel the request then, and a graph that runs inside it is cut off in the middle. In the example, the graph runs <Py>in a task of its own</Py><Ts>on its own</Ts>, and the request only reads from it. So the reply is there when the user comes back. If you'd rather end the run, call <Py>[`astop`](../reference/python.md#astop)</Py><Ts>[`stop`](../reference/typescript/index.md#stop)</Ts>.
+
+## One run at a time
+
+Wait until a run has ended before you start the next one in the same thread. If you stop it from another server, [`astop` can wait for that](stopping.mdx#wait-until-the-run-has-ended). LangGraph doesn't check this, and two runs at once can lose messages, with or without this package.
+
+If you start a second one anyway, it first checks whether the other one still works. If it does, the second one fails with <Py>[`ThreadBusy`](../reference/python.md#threadbusy)</Py><Ts>[`ThreadBusy`](../reference/typescript/index.md#threadbusy)</Ts> after about 2 seconds, before its first model or tool call. If the other one's server has died, the second one starts after 6 seconds.
+
+:::warning
+
+This catches mistakes, but **it isn't a lock**. Two runs that start within the same few milliseconds can miss each other. If that can happen in your app, use a lock for each thread, for example in Redis or Postgres.
+
+:::
+
+### When you replace a server
+
+If a server hangs, its last save can still reach the database after the next run has started, and break the thread. This is rare. Make sure that the old process has really ended, and wait a few seconds before you start the next run in its threads.
+
+## After a crash
+
+If a server dies, the thread is still there, up to the last step that was saved. But if a tool was working at that moment, nobody knows how far it got. An email may have been sent or not.
+
+If LangGraph continues such a run, **it runs that tool again from its start**, with or without this package. <Py>[LangGraph's guide](https://docs.langchain.com/oss/python/langgraph/fault-tolerance#retry-boundaries-and-idempotency)</Py><Ts>[LangGraph's guide](https://docs.langchain.com/oss/javascript/langgraph/fault-tolerance#retry-boundaries-and-idempotency)</Ts> explains why, and gives the same advice as here. It's best if all your tools can run twice. How you continue depends on them:
+
+| Your tools | Continue with | The tool that was working |
+|---|---|---|
+| Can run twice without harm, such as a search | [<Py>`acarry_on`</Py><Ts>`carryOn`</Ts>](#continue-where-it-left-off) | Runs again |
+| Some can't | The same, and [list them](#tools-that-you-cant-change) in <Py>`never_rerun`</Py><Ts>`neverRerun`</Ts> | Only runs again if it isn't in the list |
+| Can't | [A new message](#continue-with-a-new-message) | Doesn't run again |
+
+When a tool doesn't run again, the model reads that it may or may not have taken effect. Whichever way you continue, the new run [first makes sure](#one-run-at-a-time) that the old one is dead, so it can start a few seconds late.
+
+### Make a tool safe to run twice
+
+Give each thing that the tool does a key, and look it up before you do it again. **Take the key from your own data,** such as the number of an invoice:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from collections.abc import Awaitable, Callable
+
+from langchain_core.tools import BaseTool, tool
+from langgraph.store.base import BaseStore
+
+def invoice_tool(store: BaseStore, send: Callable[[str], Awaitable[None]]) -> BaseTool:
+    @tool
+    async def email_invoice(invoice: str) -> str:
+        """Email an invoice to the customer."""
+        key = f"invoice-{invoice}"  # the same each time, also if the model tries again
+        earlier = await store.aget(("emails",), key)
+        if earlier and earlier.value["status"] == "sent":
+            return "Sent."
+        if earlier:  # an earlier try didn't finish
+            return "This email may already have been sent. Ask the user to check."
+
+        await store.aput(("emails",), key, {"status": "sending"})
+        await send(invoice)
+        await store.aput(("emails",), key, {"status": "sent"})
+        return "Sent."
+
+    return email_invoice
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import type { BaseStore } from "@langchain/langgraph";
+import { tool } from "langchain";
+import { z } from "zod";
+
+export const invoiceTool = (store: BaseStore, send: (invoice: string) => Promise<void>) =>
+  tool(
+    async ({ invoice }) => {
+      const key = `invoice-${invoice}`; // the same each time, also if the model tries again
+      const earlier = await store.get(["emails"], key);
+      if (earlier?.value.status === "sent") return "Sent.";
+      // An earlier try didn't finish
+      if (earlier) return "This email may already have been sent. Ask the user to check.";
+
+      await store.put(["emails"], key, { status: "sending" });
+      await send(invoice);
+      await store.put(["emails"], key, { status: "sent" });
+      return "Sent.";
+    },
+    {
+      name: "email_invoice",
+      description: "Email an invoice to the customer.",
+      schema: z.object({ invoice: z.string() }),
+    },
+  );
+```
+
+</TabItem>
+</Tabs>
+
+`send` is your own function that sends the email. For `store`, use one of LangGraph's <Py>[stores](https://docs.langchain.com/oss/python/langgraph/stores)</Py><Ts>[stores](https://docs.langchain.com/oss/javascript/langgraph/stores)</Ts> that saves to your database, or a table of your own.
+
+If the tool finds `sending`, an earlier try didn't finish, and the email may or may not have gone out. **If your email service can tell you, ask it there,** and only ask the user if it can't.
+
+Some services take a key with each request, and ignore a second one with the same key. [Resend](https://resend.com/docs/dashboard/emails/idempotency-keys) does that for emails, for 24 hours. Then you don't need a store. It also helps if the same invoice can be sent from two places at the same moment, which the example doesn't prevent.
+
+**If you have no such key,** use the id of the tool call: <Py>add `call_id: Annotated[str, InjectedToolCallId]` to the arguments of the tool</Py><Ts>it's `toolCallId` in the second argument of the tool</Ts>. It's the same when LangGraph runs a call again, but not when the model tries again. It also needs `durability="sync"`.
+
+### Save each step before the next one
+
+By default, LangGraph saves in the background while the next step already runs. In rare cases, a crash then loses the model's reply although its tool has done its work. The model is asked again, and its new call has a new id.
+
+With <Py>`graph.astream(input, config, durability="sync")`</Py><Ts>`graph.stream(input, { ...config, durability: "sync" })`</Ts>, LangGraph waits until each step is saved. Use it for agents with tools that must not run twice. Each step then takes as long as your database needs to save it.
+
+### Tools that you can't change
+
+Some tools come from somewhere else, such as an MCP server. If one of them must not run twice, give its name to the middleware:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langgraph_stoppable.middleware import StoppableMiddleware
+
+StoppableMiddleware(saver, never_rerun=["send_email"])
+```
+
+In your own graph, pass it to `atool_call`, for example with [`functools.partial`](https://docs.python.org/3/library/functools.html#functools.partial): `ToolNode(tools, awrap_tool_call=partial(atool_call, never_rerun=["send_email"]))`.
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { stoppableMiddleware } from "langgraph-stoppable/middleware";
+
+stoppableMiddleware({ checkpointer, neverRerun: ["send_email"] });
+```
+
+In your own graph, pass it to `stoppableTools(tools, { neverRerun: ["send_email"] })`.
+
+</TabItem>
+</Tabs>
+
+If the server dies while `send_email` may have been working, <Py>[`acarry_on`](../reference/python.md#acarry_on)</Py><Ts>[`carryOn`](../reference/typescript/index.md#carryon)</Ts> doesn't run it again. If it was still waiting for approval, it runs once the user approves it.
+
+- **The email may not have gone out.** It's best if the model has a tool to check that. Otherwise it can ask the user.
+- **You need [`durability="sync"`](#save-each-step-before-the-next-one),** and you have to continue with <Py>[`acarry_on`](../reference/python.md#acarry_on)</Py><Ts>[`carryOn`](../reference/typescript/index.md#carryon)</Ts> or <Py>[`aresume`](../reference/python.md#aresume)</Py><Ts>[`resume`](../reference/typescript/index.md#resume)</Ts>. With <Py>`None`</Py><Ts>`null`</Ts>, LangGraph runs the tool again.
+- **It needs your database.** If the run can't save that the tool starts, the tool doesn't start, and the run fails.
+- **If a tool starts a subagent,** put the name of that tool in the list. The subagent may start again from the beginning, and then its calls are new ones.
+
+You can also let the tool only put the email in a queue, and let a worker of your own send it and ignore duplicates. It still needs a key to recognize those.
+
+### Continue where it left off
+
+Use <Py>[`acarry_on`](../reference/python.md#acarry_on)</Py><Ts>[`carryOn`](../reference/typescript/index.md#carryon)</Ts> for the input, instead of <Py>`None`</Py><Ts>`null`</Ts>:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph.state import CompiledStateGraph
+
+from langgraph_stoppable import Stop, acarry_on, aopen_interrupts
+
+async def after_a_crash(agent: CompiledStateGraph, config: RunnableConfig, run_id: str) -> None:
+    command = await acarry_on(agent, config)  # with decisions that got lost
+    state = await agent.aget_state(config)
+    if command or (state.tasks and not await aopen_interrupts(agent, config)):
+        async for _ in agent.astream(command, config, control=Stop(run_id=run_id), stream_mode="messages"):
+            ...  # show it on the page, in the same way as your other runs
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import type { RunnableConfig } from "@langchain/core/runnables";
+import { type StateSnapshot } from "@langchain/langgraph";
+import type { ReactAgent } from "langchain";
+import { carryOn, openInterrupts, Stop } from "langgraph-stoppable";
+
+export async function afterACrash(agent: ReactAgent, config: RunnableConfig, runId: string) {
+  const command = await carryOn(agent, config); // with decisions that got lost
+  const state: StateSnapshot = await agent.getState(config);
+  if (command || (state.tasks.length && !(await openInterrupts(agent, config)).length)) {
+    const options = { ...config, control: new Stop({ runId }), streamMode: "messages" as const };
+    for await (const _ of await agent.stream(command, options)); // show it on the page, in the same way as your other runs
+  }
+}
+```
+
+</TabItem>
+</Tabs>
+
+Without it, LangGraph can ask again for an approval that the user has already given, and a run that the user had stopped would continue. With it, a stopped run only saves that it was stopped, and ends.
+
+- **Hold the thread's lock around all of this.** A decision whose tool is still working looks like one that got lost, so without the lock the tool could run twice.
+- **Check `state.tasks`, not `state.next`,** which can be empty though the run isn't done.
+
+### After a planned shutdown
+
+LangGraph can also <Py>[end a run between two steps](https://docs.langchain.com/oss/python/langgraph/fault-tolerance#graceful-shutdown)</Py><Ts>[end a run between two steps](https://docs.langchain.com/oss/javascript/langgraph/fault-tolerance#graceful-shutdown)</Ts>, for example before a deployment: call <Py>`request_drain()`</Py><Ts>`requestDrain()`</Ts> on the run's `Stop`. Continue with <Py>[`acarry_on`](../reference/python.md#acarry_on)</Py><Ts>[`carryOn`](../reference/typescript/index.md#carryon)</Ts> in the same way. Tools that hadn't started run then, also those in <Py>`never_rerun`</Py><Ts>`neverRerun`</Ts>.
+
+Don't send a new message instead. If the run hadn't begun its first step yet, LangGraph then drops the message that started it.
+
+### Continue with a new message
+
+Send a message as you always do, from the user or from your app, such as "The server was restarted. Check what is done, and then go on." Tools that had finished keep their results. If the user had just approved something and the tool wasn't done yet, that approval is gone, and the model may ask for it again.
+
+### What is lost
+
+Text that was on the screen and not saved yet, and what a subgraph did in that turn. Without [`durability="sync"`](#save-each-step-before-the-next-one), the last steps can be lost too. With `durability="exit"`, the whole turn is lost, also the user's message, and there is nothing to continue.
+
+<Py>Don't use `durability="exit"` with deepagents in a sync graph. In rare cases, LangGraph then loses results of tools that had finished when a run fails, also without this package.</Py>
+
+## When you shut down a server
+
+Before a deploy, the model or tool that works should finish, and another server should do the rest. <Py>[`Stop`](../reference/python.md#stop)</Py><Ts>[`Stop`](../reference/typescript/index.md#stop-1)</Ts> has LangGraph's <Py>`request_drain()`</Py><Ts>`requestDrain()`</Ts> for that:
+
+| | `stop()` | <Py>`request_drain()`</Py><Ts>`requestDrain()`</Ts> |
+|---|---|---|
+| For | A user who wants the agent to stop | A server that shuts down |
+| The model or tool that works | Is cut off | Finishes |
+| The run | Is over | Continues later |
+| The stream | Ends normally | Raises LangGraph's `GraphDrained`, unless that was the last step |
+
+Keep the <Py>[`Stop`](../reference/python.md#stop)</Py><Ts>[`Stop`](../reference/typescript/index.md#stop-1)</Ts> of each run, and drain them all when the server is told to end:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from langchain_core.runnables import RunnableConfig
+from langgraph.errors import GraphDrained
+from langgraph.graph.state import CompiledStateGraph
+
+from langgraph_stoppable import Stop
+
+running: set[Stop] = set()  # the runs on this server
+
+
+async def run(
+    agent: CompiledStateGraph,
+    config: RunnableConfig,
+    message: dict[str, Any],
+    run_id: str,
+    continue_later: Callable[[RunnableConfig], Awaitable[None]],  # yours. It could add a job to a queue, for example
+) -> None:
+    control = Stop(run_id=run_id)
+    running.add(control)
+    try:
+        async for _ in agent.astream(message, config, control=control, stream_mode="messages"):
+            ...  # show it on the page
+    except GraphDrained:
+        await continue_later(config)  # on another server
+    finally:
+        running.discard(control)
+
+
+def shut_down() -> None:
+    """Call this when the server is told to end, usually by the signal SIGTERM. Then wait until `running` is empty."""
+    for control in tuple(running):
+        control.request_drain()
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import type { RunnableConfig } from "@langchain/core/runnables";
+import { isGraphDrained } from "@langchain/langgraph";
+import type { ReactAgent } from "langchain";
+import { Stop } from "langgraph-stoppable";
+
+type Input = Parameters<ReactAgent["stream"]>[0];
+
+/** The runs on this server. */
+export const running = new Set<Stop>();
+
+export async function run(
+  agent: ReactAgent,
+  config: RunnableConfig,
+  message: Input,
+  runId: string,
+  continueLater: (config: RunnableConfig) => Promise<void>, // yours. It could add a job to a queue, for example
+) {
+  const control = new Stop({ runId });
+  running.add(control);
+  try {
+    const options = { ...config, control, streamMode: "messages" as const };
+    for await (const _ of await agent.stream(message, options)) {
+      // show it on the page
+    }
+  } catch (error) {
+    if (!isGraphDrained(error)) throw error;
+    await continueLater(config); // on another server
+  } finally {
+    running.delete(control);
+  }
+}
+
+/** Call this when the server is told to end, usually by the signal SIGTERM. Then wait until `running` is empty. */
+export function shutDown() {
+  for (const control of running) control.requestDrain();
+}
+```
+
+</TabItem>
+</Tabs>
+
+On the other server, [continue where it left off](#continue-where-it-left-off). If a step takes longer than your platform waits, it's cut off as in a crash, and <Py>`continue_later`</Py><Ts>`continueLater`</Ts> isn't called. So also look for runs that nobody continued.

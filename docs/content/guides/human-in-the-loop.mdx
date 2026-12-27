@@ -1,0 +1,75 @@
+---
+title: Human-in-the-Loop (HITL)
+---
+
+A tool can pause and wait for the user, for example to approve a payment. This package makes sure that each decision reaches the tool it was meant for, and that you can still stop the run or write something else.
+
+A tool waits for the user with LangGraph's <Api name="interrupt" />:
+
+<Example python="approvals.py" typescript="approvals.ts" name="tool" />
+
+The stream then ends, and the graph waits. Continuing takes two steps:
+
+1. <Api name="open_interrupts" /> returns what the tools are waiting for: an `id`, and as `value` what the tool passed to <Api name="interrupt" />.
+2. <Api name="resume" /> takes the user's decision for each `id`, and returns the input for the next run.
+
+In a terminal, that's one function:
+
+<Example python="approvals.py" typescript="approvals.ts" name="terminal" />
+
+## With LangChain's middleware
+
+<Api name="HumanInTheLoopMiddleware" /> asks for you, before a tool runs. Its `value` lists all tool calls that need a decision, and the resume value has one decision for each, in the same order:
+
+<Example python="approvals.py" typescript="approvals.ts" name="middleware" />
+
+Give what this returns to <Api name="resume" />, as in the terminal example.
+
+With <Py>`interrupt_mode="per_call"`</Py><Ts>`interruptMode: "per_call"`</Ts>, each tool call has an interrupt of its own. The call's `name` and `args` are then directly in `value`, and the resume value is one decision, such as <Py>`{"type": "approve"}`</Py><Ts>`{ type: "approve" }`</Ts>.
+
+## In a web app
+
+There, the two steps are two requests:
+
+<Example python="approvals.py" typescript="approvals.ts" name="web" />
+
+- **Hold the lock around <Api name="resume" /> and the run.** Two decisions at once would be two runs at once, [which LangGraph can't handle](production.mdx#one-run-at-a-time).
+- **You can resume only some of the interrupts.** The others are open again when that run ends, with the same ids.
+- **If the user writes something instead,** send it as the next message. That closes the open interrupts, and the model reads that the tools may or may not have taken effect.
+
+Here is that last case with and without this package, with a fake model and scripted replies:
+
+![The user writes something else instead of approving a booking. Plain LangGraph gets no reply. With langgraph-stoppable, the agent asks to approve the new booking.](/examples/approval.png)
+
+## Why not resume with a plain `Command`?
+
+<Api name="Command" /> with `resume: "yes"` works until something is out of step. LangGraph takes a plain resume value for whatever is asked **now**:
+
+- Someone says yes to an old message on their screen, and approves a new payment that they never saw.
+- The same yes is sent twice, and the second one goes to the next interrupt.
+
+<Api name="resume" /> takes the id of the interrupt, and fails with <Api name="NotWaiting" /> if that one isn't open any more. If two decisions for it arrive at the same moment, only one counts, also on two servers.
+
+It also saves the decision before the tool runs, so it isn't lost if the server dies. [After a crash](production.mdx#after-a-crash) shows how to continue with it.
+
+## Several tools in one task
+
+This only matters in a custom graph. If several tools run in one task, LangGraph matches resume values by the order in which the tools interrupt. That order can change, so a yes for one tool can go to another. <Api name="resume" /> fails with <Api name="SharedTask" /> when that could happen, except in [cases that it can't see](custom-graphs.mdx#tools-inside-a-node-that-you-wrote).
+
+To avoid it, [send each tool call to a task of its own](custom-graphs.mdx#one-task-for-each-call).
+
+If your tools always interrupt in the same order, <Py>`allow_shared_task=True`</Py><Ts>`allowSharedTask: true`</Ts> turns the check off.
+
+## A safety net for what can't be undone
+
+For payments and the like, let the tool check what was approved. Your UI then sends back what the user saw, and not only a yes. If that ends up at the wrong tool, it does nothing:
+
+<Example python="approvals.py" typescript="approvals.ts" name="checked" />
+
+The resume value is <Py>`{"approved": payment}`</Py><Ts>`{ approved: payment }`</Ts> here, where `payment` is the `value` of the interrupt. This only prevents a wrong yes. It doesn't keep a tool from [running twice](production.mdx#make-a-tool-safe-to-run-twice).
+
+## Stops and interrupts
+
+If the user stops while tools still work beside one that interrupts, the interrupt is usually taken back, and the model reads that the tool was waiting for approval. It stays open if the stop comes just as LangGraph saves it, or if the other tool only started after the first one had asked.
+
+So **always look for open interrupts after a stream has ended**, also after a stop. The user can still decide, or write something else. If a run is already waiting, there's nothing left to stop.

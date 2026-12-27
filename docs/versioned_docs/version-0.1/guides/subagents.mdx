@@ -1,0 +1,228 @@
+---
+title: Subagents
+---
+
+A subagent is an agent that your agent starts from a tool. A stop ends it together with the main agent.
+
+Add the middleware to the main agent. A subagent needs a <Py>[`StoppableMiddleware`](../reference/python.md#stoppablemiddleware)</Py><Ts>[`stoppableMiddleware`](../reference/typescript/middleware.md#stoppablemiddleware)</Ts> of its own only <Py>in two cases: [it has a memory](#a-subagent-with-a-memory), or [you call it from a sync tool](#the-main-agent-doesnt-know-what-a-stopped-subagent-did) and want what it did so far</Py><Ts>if [it has a memory](#a-subagent-with-a-memory)</Ts>.
+
+## With deepagents
+
+deepagents starts subagents with a tool of its own, called `task`. Here, <Py>`small_model`</Py><Ts>`smallModel`</Ts> is a cheaper model for the subagent:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from deepagents import create_deep_agent
+
+from langgraph_stoppable.middleware import deepagents_middleware
+
+agent = create_deep_agent(
+    model,
+    middleware=deepagents_middleware(saver),  # only here, not in the subagent
+    subagents=[
+        {
+            "name": "researcher",
+            "description": "Researches a question.",
+            "system_prompt": "You are a thorough researcher.",
+            "model": small_model,
+        }
+    ],
+    checkpointer=saver,
+)
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { createDeepAgent } from "deepagents";
+import { deepagentsMiddleware } from "langgraph-stoppable/middleware";
+
+const agent = createDeepAgent({
+  model,
+  middleware: deepagentsMiddleware({ checkpointer }), // only here, not in the subagent
+  subagents: [
+    {
+      name: "researcher",
+      description: "Researches a question.",
+      systemPrompt: "You are a thorough researcher.",
+      model: smallModel,
+    },
+  ],
+  checkpointer,
+});
+```
+
+</TabItem>
+</Tabs>
+
+## With your own tool
+
+You can also <Py>[call an agent from a tool](https://docs.langchain.com/oss/python/langchain/multi-agent/subagents)</Py><Ts>[call an agent from a tool](https://docs.langchain.com/oss/javascript/langchain/multi-agent/subagents)</Ts> that you write:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langchain.agents import create_agent
+from langchain_core.tools import tool
+
+from langgraph_stoppable.middleware import StoppableMiddleware
+
+researcher = create_agent(small_model)
+
+@tool
+async def research(question: str) -> str:
+    """Research a question."""
+    result = await researcher.ainvoke({"messages": [("user", question)]})  # no control=Stop() here
+    return result["messages"][-1].text
+
+agent = create_agent(model, [research], middleware=[StoppableMiddleware(saver)], checkpointer=saver)
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { createAgent, tool } from "langchain";
+import { stoppableMiddleware } from "langgraph-stoppable/middleware";
+import { z } from "zod";
+
+const researcher = createAgent({ model: smallModel });
+
+const research = tool(
+  async ({ question }) => {
+    const result = await researcher.invoke({ messages: [{ role: "user", content: question }] }); // no new Stop() here
+    return result.messages.at(-1)?.text ?? "";
+  },
+  { name: "research", description: "Research a question.", schema: z.object({ question: z.string() }) },
+);
+
+const agent = createAgent({
+  model,
+  tools: [research],
+  middleware: [stoppableMiddleware({ checkpointer })],
+  checkpointer,
+});
+```
+
+</TabItem>
+</Tabs>
+
+## What just works
+
+- **One stop ends everything:** the main agent, all subagents that work at that moment, and their model calls and tools.
+- **Finished subagents keep their answer.** For the others, the main agent reads that they may or may not have taken effect.
+- **A tool in a subagent can ask the user.** The question shows up in <Py>[`aopen_interrupts`](../reference/python.md#aopen_interrupts)</Py><Ts>[`openInterrupts`](../reference/typescript/index.md#openinterrupts)</Ts> of the main agent, and you [resume](human-in-the-loop.mdx) the main agent as usual.
+
+## Things to watch out for
+
+### The main agent doesn't know what a stopped subagent did
+
+If a subagent sent two emails and was stopped while writing the third, the main agent only reads that the whole task may or may not have taken effect.
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+With your own tool, you can return what there is so far. The main agent then reads that instead:
+
+```python
+import asyncio
+
+from langchain_core.tools import tool
+
+@tool
+async def research(question: str) -> str:
+    """Research a question."""
+    text = ""
+    try:
+        async for token, _ in researcher.astream({"messages": [("user", question)]}, stream_mode="messages"):
+            text += token.text
+    except asyncio.CancelledError:
+        return f"Cut off by the user. So far: {text}"
+    return text
+```
+
+In a sync tool, give the subagent `StoppableMiddleware()`. Its `invoke` then returns normally after a stop, with everything it did so far in its messages:
+
+```python
+from langchain.agents import create_agent
+from langchain_core.tools import tool
+
+from langgraph_stoppable import stopped
+from langgraph_stoppable.middleware import StoppableMiddleware
+
+researcher = create_agent(small_model, tools, middleware=[StoppableMiddleware()])
+
+@tool
+def research(question: str) -> str:
+    """Research a question."""
+    messages = researcher.invoke({"messages": [("user", question)]})["messages"]
+    if stopped():
+        return "Cut off by the user. So far:\n" + "\n".join(message.text for message in messages[1:])
+    return messages[-1].text
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+LangChain.js [drops what a tool returns after a stop](stopping.mdx#asynchronous), so you can't return the text so far. If the main agent has to know about each step, let the subagent's tools write it down where the main agent can look it up, such as in your database.
+
+</TabItem>
+</Tabs>
+
+### Files that a stopped subagent wrote can be gone
+
+By default, a subagent in deepagents hands its files over when it ends. If it's stopped before that, they are lost. To keep them, use a <Py>[backend](https://docs.langchain.com/oss/python/deepagents/backends)</Py><Ts>[backend](https://docs.langchain.com/oss/javascript/deepagents/backends)</Ts> that saves them somewhere else, such as on disk or in a store.
+
+### Don't give a subagent a `Stop` of its own
+
+It uses the main agent's automatically. If you pass `control` as well, a subagent with our middleware fails with <Py>[`ThreadBusy`](../reference/python.md#threadbusy)</Py><Ts>[`ThreadBusy`](../reference/typescript/index.md#threadbusy)</Ts>, because it looks like a second run in the same thread.
+
+### A subagent with a memory
+
+With <Py>`checkpointer=True`</Py><Ts>`checkpointer: true`</Ts>, a subagent remembers its earlier calls in the thread. A stop can then leave a tool call without a result in **its** conversation, which most providers refuse. So add <Py>[`StoppableMiddleware`](../reference/python.md#stoppablemiddleware)</Py><Ts>[`stoppableMiddleware`](../reference/typescript/middleware.md#stoppablemiddleware)</Ts> to the subagent. It needs no checkpointer here:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langchain.agents import create_agent
+
+from langgraph_stoppable.middleware import StoppableMiddleware
+
+researcher = create_agent(
+    small_model,
+    tools,
+    middleware=[StoppableMiddleware()],  # repairs the subagent's own conversation
+    checkpointer=True,  # LangGraph then keeps it, in the checkpointer of the main agent
+)
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { createAgent } from "langchain";
+import { stoppableMiddleware } from "langgraph-stoppable/middleware";
+
+const researcher = createAgent({
+  model: smallModel,
+  tools,
+  middleware: [stoppableMiddleware()], // repairs the subagent's own conversation
+  checkpointer: true, // LangGraph then keeps it, in the checkpointer of the main agent
+});
+```
+
+</TabItem>
+</Tabs>
+
+### Your tool starts over when the user has decided
+
+If a tool inside the subagent asks the user, LangGraph runs your own tool around it again from its first line after the decision. The subagent itself continues where it was. So don't do anything before you call the subagent that must not happen twice.
+
+### Subagents on another server keep working
+
+deepagents also has <Py>[async subagents](https://docs.langchain.com/oss/python/deepagents/async-subagents)</Py><Ts>[async subagents](https://docs.langchain.com/oss/javascript/deepagents/async-subagents)</Ts>, which work on a server of their own and are meant to outlive the run. A stop doesn't reach them. The agent can end them with its `cancel_async_task` tool.

@@ -1,0 +1,200 @@
+---
+title: Logging
+---
+
+You see warnings without setting anything up. Everything else is hidden until you ask for it.
+
+## Choose what you see
+
+| Level | What it shows |
+|---|---|
+| Warning | Something that you may have to look at: a tool that didn't end after a stop, or a checkpointer that can't be reached |
+| Info | Stops, repaired conversations and crashes. A run that nobody stops usually logs nothing here |
+| Debug | Every step of a run, and runs or decisions that were refused |
+
+<Py>
+
+The lines go to Python's standard `logging`, under the name `langgraph_stoppable`. This shows info and warnings:
+
+```python
+import logging
+
+logging.basicConfig()  # leave this out if your app sets up logging already
+logging.getLogger("langgraph_stoppable").setLevel(logging.INFO)
+```
+
+Use `logging.DEBUG` for everything, or `logging.ERROR` for nothing. LangGraph's own logger is called `langgraph`, and its settings don't apply here.
+
+</Py>
+
+<Ts>
+
+Without a logger, warnings go to `console.warn`, and nothing else is shown. This shows everything:
+
+```ts
+import { setLogger } from "langgraph-stoppable";
+
+setLogger(console);
+```
+
+[`setLogger`](../reference/typescript/index.md#setlogger) takes any object that has `debug`, `info` and `warn`. It replaces the console, so no line is shown twice. Your logger gets all levels, and decides itself what to show. To see info and warnings only:
+
+```ts
+import { setLogger } from "langgraph-stoppable";
+
+setLogger({ debug: () => {}, info: console.info, warn: console.warn });
+```
+
+It counts for the whole process, so call it once, when your app starts.
+
+</Ts>
+
+## Use a structured logger
+
+Each line is a short message, and its details are separate fields, so you can search for all lines of one run.
+
+<Py>
+
+The fields are in the `extra` of each line, which Python's own formatter doesn't show. With [structlog](https://www.structlog.org), add `ExtraAdder`:
+
+```python
+import logging
+
+import structlog
+
+handler = logging.StreamHandler()
+handler.setFormatter(
+    structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=[
+            structlog.stdlib.add_log_level,
+            structlog.stdlib.ExtraAdder(),  # this adds the fields
+        ],
+        processors=[
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            structlog.processors.JSONRenderer(),
+        ],
+    )
+)
+logging.basicConfig(handlers=[handler])
+logging.getLogger("langgraph_stoppable").setLevel(logging.INFO)
+```
+
+A stop then looks like this:
+
+```json
+{"event": "Stop requested, run state: working", "level": "info", "thread_id": "1", "run_id": "r", "run_state": "working"}
+```
+
+`foreign_pre_chain` is for all packages that use Python's `logging`, so you'll see the extra fields of others too.
+
+</Py>
+
+<Ts>
+
+Your logger gets the message first, and then an object with the fields. [winston](https://github.com/winstonjs/winston) works like that, so you can pass a winston logger to [`setLogger`](../reference/typescript/index.md#setlogger) as it is.
+
+[pino](https://getpino.io) wants the fields first, and would lose them. So swap the two:
+
+```ts
+import { setLogger } from "langgraph-stoppable";
+import pino from "pino";
+
+const log = pino();
+setLogger({
+  debug: (message, fields) => log.debug(fields, message),
+  info: (message, fields) => log.info(fields, message),
+  warn: (message, fields) => log.warn(fields, message),
+});
+```
+
+A stop then looks like this. We left out what pino adds itself:
+
+```json
+{"level":30,"threadId":"1","runId":"r","runState":"working","msg":"[langgraph-stoppable] Stop requested, run state: working"}
+```
+
+If a line is about an error, the error is in the field `err`. pino shows its message and stack. winston prints it as `{}`, unless you add a format that handles it.
+
+</Ts>
+
+## Find out why a stop did nothing
+
+Turn on info, stop a run, and look for these two lines:
+
+1. **"Stop requested"** comes from the server that called <Py>[`astop`](../reference/python.md#astop)</Py><Ts>[`stop`](../reference/typescript/index.md#stop)</Ts>. The run state says what it found: a run that was `working`, one that was `not_working` at that moment, or `not_found`.
+2. **"Stop received"** comes from the server that has the run. The [source](#info) says how the stop got there.
+
+| You see | What it means |
+|---|---|
+| Neither | <Py>[`astop`](../reference/python.md#astop)</Py><Ts>[`stop`](../reference/typescript/index.md#stop)</Ts> wasn't called, or it raised an error |
+| Only the first, with `not_found` | The run hasn't begun yet, or a newer one has. If it should have been running, [check these](stopping.mdx#a-stop-does-nothing) |
+| Only the first, with `not_working` | The run was over, or it was waiting for the user |
+| Only the first, with `working` | The run can't reach the checkpointer, or its server has died. Look for a warning there |
+| Both | The stop arrived. If the stream still doesn't end, something ignores it, usually [a tool](stopping.mdx#how-tools-are-stopped) |
+
+## What is never logged
+
+Messages, the arguments and results of tools, and the user's decisions aren't in any line, because they can hold personal data. The text of a tool's error can too, so it only comes at debug. The warning has the type of the error.
+
+## All lines
+
+Each line has the <Py>`thread_id`</Py><Ts>`threadId`</Ts>, and the <Py>`run_id`</Py><Ts>`runId`</Ts> if it's known and you gave the run one. Here, `export` stands for the name of the tool. <Ts>Each message starts with `[langgraph-stoppable]`.</Ts>
+
+### Warning
+
+| Message | More fields |
+|---|---|
+| Tool export didn't end in time after a stop, and was left behind. It may still be working | `tool`, <Py>`tool_call_id`, `stop_timeout`</Py><Ts>`toolCallId`, `stopTimeout`</Ts> |
+| Tool export failed while it was being stopped | `tool`, <Py>`tool_call_id`, `error_type`</Py><Ts>`toolCallId`, `errorType`</Ts> |
+| Couldn't look for a stop. Trying again until it works | <Py>The error, as `exc_info`</Py><Ts>`err`</Ts> |
+| Couldn't save that a run works. It continues, and tries again until it works | <Py>The error, as `exc_info`</Py><Ts>`err`</Ts> |
+| Couldn't save that a run stopped working | <Py>The error, as `exc_info`</Py><Ts>`err`</Ts> |
+| Couldn't save that a run was stopped before it began | <Py>The error, as `exc_info`</Py><Ts>`err`</Ts> |
+| The checkpointer is slow. Others may think for a moment that this run still works | |
+
+<Ts>
+
+You won't get the first two for tools made with `tool()` and a Zod schema, because LangChain.js itself [gives up on them](stopping.mdx#asynchronous) at a stop.
+
+</Ts>
+
+### Info
+
+| Message | More fields |
+|---|---|
+| Stop requested, run state: working | <Py>`run_state`</Py><Ts>`runState`</Ts>: `working`, `not_working` or `not_found` |
+| Stop received, source: checkpointer | `source`, see below |
+| Model call cut off by a stop | <Py>`kept_text`</Py><Ts>`keptText`</Ts>: whether there was any text to keep |
+| Tool export cut off by a stop | `tool`, <Py>`tool_call_id`</Py><Ts>`toolCallId`</Ts> |
+| Conversation repaired | <Py>`kept_results`, `stand_ins`</Py><Ts>`keptResults`, `standIns`</Ts>: how many missing results we found, and how many got a notice instead |
+| Tool export may have worked before a crash, and doesn't run again | `tool`, <Py>`tool_call_id`</Py><Ts>`toolCallId`</Ts>. It's in [`never_rerun`](production.mdx#tools-that-you-cant-change) |
+| Continuing after a crash | <Py>`lost_decisions`, `was_stopped`</Py><Ts>`lostDecisions`, `wasStopped`</Ts> |
+| The last run of this thread seems to have died. Starting without it | <Py>`last_run_id`</Py><Ts>`lastRunId`</Ts> |
+
+The `source` of a stop is one of these:
+
+| Source | How the stop arrived |
+|---|---|
+| `stop_object` | Your code called <Py>[`Stop.stop()`](../reference/python.md#stopstop)</Py><Ts>[`Stop.stop()`](../reference/typescript/index.md#stop-2)</Ts> |
+| `same_process` | <Py>[`astop`](../reference/python.md#astop)</Py><Ts>[`stop`](../reference/typescript/index.md#stop)</Ts> was called in the process that has the run |
+| `checkpointer` | The run found it in the checkpointer, usually because another server called <Py>[`astop`](../reference/python.md#astop)</Py><Ts>[`stop`](../reference/typescript/index.md#stop)</Ts> |
+| `before_start` | It was there before the run began |
+| `before_crash` | The user had stopped the run before its server died |
+
+### Debug
+
+| Message | More fields |
+|---|---|
+| Model call started | |
+| Model call ended | `outcome`: `done` or `failed` |
+| Tool export started | `tool`, <Py>`tool_call_id`</Py><Ts>`toolCallId`</Ts> |
+| Tool export ended | The same, and `outcome`: `done`, `failed` or `interrupted` |
+| The error of tool export | The same, <Py>`error_type`, and the error as `exc_info`</Py><Ts>`errorType` and `err`</Ts> |
+| Listener started | |
+| Listener ended | |
+| Run refused, because another one works in this thread | |
+| Decision refused, because the interrupt isn't open | <Py>`interrupt_ids`</Py><Ts>`interruptIds`</Ts> |
+| Decision refused, because several tools share a task | <Py>`interrupt_ids`</Py><Ts>`interruptIds`</Ts> |
+| Decision refused, because another one was first | <Py>`interrupt_ids`</Py><Ts>`interruptIds`</Ts> |
+
+[The listener](../how-it-works.mdx#what-does-this-add-to-my-app) looks for stops while a model or tool works. We don't log each time that it looks.

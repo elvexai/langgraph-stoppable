@@ -1,0 +1,255 @@
+---
+title: Background tasks
+---
+
+If some work is slow, such as exporting many orders, a tool can start it in the background and return right away. Decide first what should happen to a job when the reply ends:
+
+- [It ends too](#jobs-that-end-with-the-reply). This is simpler, and what users expect when they stop the agent.
+- [It goes on](#jobs-that-go-on-after-the-reply), and the agent hears about it later. For work that takes longer than a user wants to wait.
+
+## Jobs that end with the reply
+
+One tool starts an export, and another one waits for its result. When the reply ends, `send` cancels the jobs that still run, and gives them 5 seconds to clean up:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+import asyncio
+from collections import defaultdict
+
+from langchain.tools import ToolRuntime, tool
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph.state import CompiledStateGraph
+
+from langgraph_stoppable import Stop
+
+jobs: defaultdict[str, dict[int, asyncio.Task[str]]] = defaultdict(dict)  # for each thread, by year
+
+async def export(year: int) -> str:
+    try:
+        return await export_orders(year)
+    except asyncio.CancelledError:
+        await delete_file(year)  # clean up what is half done
+        raise
+
+@tool
+async def start_export(year: int, runtime: ToolRuntime) -> str:
+    """Start an export of a year's orders. Do other work meanwhile, and call get_export before you answer."""
+    jobs[runtime.config["configurable"]["thread_id"]][year] = asyncio.create_task(export(year))
+    return "Started."
+
+@tool
+async def get_export(year: int, runtime: ToolRuntime) -> str:
+    """Wait for an export that you started, and get the name of its file."""
+    job = jobs[runtime.config["configurable"]["thread_id"]].get(year)
+    return await job if job else "You haven't started this export."
+
+async def send(agent: CompiledStateGraph, thread_id: str, run_id: str, text: str) -> None:
+    config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
+    try:
+        async for token, _ in agent.astream(
+            {"messages": [("user", text)]}, config, control=Stop(run_id=run_id), stream_mode="messages"
+        ):
+            print(token.text, end="")
+    finally:
+        if left := jobs.pop(thread_id, {}).values():
+            for job in left:
+                job.cancel()  # does nothing if the job is done
+            await asyncio.wait(left, timeout=5)  # the time to clean up
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { setTimeout as sleep } from "node:timers/promises";
+import { type ReactAgent, type ToolRuntime, tool } from "langchain";
+import { Stop } from "langgraph-stoppable";
+import { z } from "zod";
+
+/** The jobs of the reply that each thread is working on. */
+const replies = new Map<string, { end: AbortController; jobs: Map<number, Promise<string>> }>();
+
+async function runExport(year: number, signal: AbortSignal) {
+  try {
+    return await exportOrders(year, signal);
+  } catch (error) {
+    if (signal.aborted) await deleteFile(year); // clean up what is half done
+    throw error;
+  }
+}
+
+const startExport = tool(
+  async ({ year }, runtime: ToolRuntime) => {
+    const { end, jobs } = replies.get(runtime.configurable?.thread_id)!;
+    const job = runExport(year, end.signal);
+    job.catch(() => {}); // get_export throws the error
+    jobs.set(year, job);
+    return "Started.";
+  },
+  {
+    name: "start_export",
+    description:
+      "Start an export of a year's orders. Do other work meanwhile, and call get_export before you answer.",
+    schema: z.object({ year: z.number() }),
+  },
+);
+
+const getExport = tool(
+  async ({ year }, runtime: ToolRuntime) =>
+    replies.get(runtime.configurable?.thread_id)?.jobs.get(year) ?? "You haven't started this export.",
+  {
+    name: "get_export",
+    description: "Wait for an export that you started, and get the name of its file.",
+    schema: z.object({ year: z.number() }),
+  },
+);
+
+async function send(agent: ReactAgent, threadId: string, runId: string, text: string) {
+  const end = new AbortController();
+  const jobs = new Map<number, Promise<string>>();
+  replies.set(threadId, { end, jobs });
+  const config = { configurable: { thread_id: threadId }, control: new Stop({ runId }) };
+  try {
+    const input = { messages: [{ role: "user", content: text }] };
+    const stream = await agent.stream(input, { ...config, streamMode: "messages" as const });
+    for await (const [token] of stream) process.stdout.write(token.text);
+  } finally {
+    end.abort(); // does nothing to jobs that are done
+    const cleanedUp = Promise.allSettled(jobs.values());
+    await Promise.race([cleanedUp, sleep(5000, undefined, { ref: false })]);
+    replies.delete(threadId);
+  }
+}
+```
+
+</TabItem>
+</Tabs>
+
+<Py>`export_orders` and `delete_file`</Py><Ts>`exportOrders` and `deleteFile`</Ts> are your own functions. Give both tools to your agent, and add <Py>[`StoppableMiddleware`](../reference/python.md#stoppablemiddleware)</Py><Ts>[`stoppableMiddleware`](../reference/typescript/middleware.md#stoppablemiddleware)</Ts> as usual.
+
+The jobs end with the stream: after <Py>[`astop`](../reference/python.md#astop)</Py><Ts>[`stop`](../reference/typescript/index.md#stop)</Ts>, if the reply fails, and if the agent forgets to collect a result. Wait until `send` returns before you send the next message. A job that needs more than 5 seconds to clean up is left behind and goes on by itself.
+
+## Jobs that go on after the reply
+
+Here, a stop only ends the reply. When the job is done, the agent gets a message about it, which goes into the same queue as the messages of the user. <Py>`Queue` and `send_all`</Py><Ts>`Queue` and `sendAll`</Ts> are from [Message queueing](queueing.mdx):
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+import asyncio
+from collections import defaultdict
+from contextvars import Context
+from uuid import uuid4
+
+from langchain.tools import ToolRuntime, tool
+from langchain_core.messages import HumanMessage
+
+from langgraph_stoppable import aopen_interrupts
+
+from .queueing import Queue, send_all
+
+queues: defaultdict[str, Queue] = defaultdict(Queue)  # for each thread
+loops: dict[str, asyncio.Task[None]] = {}
+jobs: set[asyncio.Task[None]] = set()
+
+def start_loop(thread_id: str) -> None:
+    """Send what's in the queue. Also call this after you add a message of the user."""
+    if thread_id not in loops or loops[thread_id].done():
+        config = {"configurable": {"thread_id": thread_id}}
+        loops[thread_id] = asyncio.create_task(send_all(agent, config, queues[thread_id]))
+
+async def export(thread_id: str, year: int) -> None:
+    try:
+        result = f"is done: {await export_orders(year)}"
+    except Exception as error:
+        result = f"failed: {type(error).__name__}"
+    queue = queues[thread_id]
+    queue.messages.append(HumanMessage(f"<job>The export of {year} {result}</job>", id=str(uuid4())))
+    waiting = await aopen_interrupts(agent, {"configurable": {"thread_id": thread_id}})
+    if not waiting and not queue.paused:
+        start_loop(thread_id)
+
+@tool
+async def start_export(year: int, runtime: ToolRuntime) -> str:
+    """Start an export of a year's orders. A <job> message tells you when it ends, so don't wait for it."""
+    work = export(runtime.config["configurable"]["thread_id"], year)
+    job = asyncio.create_task(work, context=Context())  # an empty context: it isn't part of this run
+    jobs.add(job)  # asyncio can lose a task that nobody holds on to
+    job.add_done_callback(jobs.discard)
+    return "Started."
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { AsyncLocalStorage } from "node:async_hooks";
+import { HumanMessage } from "@langchain/core/messages";
+import { type ToolRuntime, tool } from "langchain";
+import { openInterrupts } from "langgraph-stoppable";
+import { z } from "zod";
+import { type Queue, sendAll } from "./queueing.js";
+
+const queues = new Map<string, Queue>(); // for each thread
+const loops = new Map<string, Promise<void>>();
+const outside = AsyncLocalStorage.snapshot(); // what runs in this isn't part of a run
+
+function queueOf(threadId: string): Queue {
+  const queue = queues.get(threadId) ?? { messages: [], paused: false };
+  queues.set(threadId, queue);
+  return queue;
+}
+
+/** Send what's in the queue. Also call this after you add a message of the user. */
+function startLoop(threadId: string) {
+  if (loops.has(threadId)) return;
+  const loop = sendAll(agent, { configurable: { thread_id: threadId } }, queueOf(threadId));
+  const ended = loop.catch(console.error).finally(() => loops.delete(threadId));
+  loops.set(threadId, ended);
+}
+
+async function runExport(threadId: string, year: number) {
+  const result = await exportOrders(year).then(
+    (file) => `is done: ${file}`,
+    (error: Error) => `failed: ${error.name}`,
+  );
+  const queue = queueOf(threadId);
+  const content = `<job>The export of ${year} ${result}</job>`;
+  queue.messages.push(new HumanMessage({ content, id: crypto.randomUUID() }));
+  const waiting = await openInterrupts(agent, { configurable: { thread_id: threadId } });
+  if (!waiting.length && !queue.paused) startLoop(threadId);
+}
+
+const startExport = tool(
+  async ({ year }, runtime: ToolRuntime) => {
+    outside(() => void runExport(runtime.configurable?.thread_id, year).catch(console.error));
+    return "Started.";
+  },
+  {
+    name: "start_export",
+    description: "Start an export of a year's orders. A <job> message tells you when it ends, so don't wait for it.",
+    schema: z.object({ year: z.number() }),
+  },
+);
+```
+
+</TabItem>
+</Tabs>
+
+| When the job ends | What happens |
+|---|---|
+| The agent is working | The message comes right after the reply |
+| Nothing is running | The message starts a new reply |
+| The user stopped the last reply with <Py>`stop_all`</Py><Ts>`stopAll`</Ts> | The message waits until the user writes again, so that the agent doesn't start by itself |
+| A tool waits for a [human-in-the-loop](human-in-the-loop.mdx) decision | The message waits for the decision, because a new message would close the question |
+
+Three things to keep in mind:
+
+- **The message has the role `user`**, because the tool call already has its result: "Started." Tell the model in your system prompt that `<job>` messages come from your app.
+- **Nothing ends these jobs.** If users should be able to cancel one, <Py>keep its task and call `cancel()`</Py><Ts>pass it a `signal` that you can abort</Ts>, as in the first example.
+- **The jobs and the queue are only in memory.** They are gone if the server restarts. In production, use a job queue such as <Py>Celery</Py><Ts>BullMQ</Ts>, keep the messages in your database, and use [a lock for each thread](production.mdx#one-run-at-a-time).
+
+If the slow work is an agent of its own, look at [async subagents](subagents.mdx#subagents-on-another-server-keep-working) in deepagents first.

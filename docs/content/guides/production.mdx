@@ -1,0 +1,147 @@
+---
+title: Running in production
+---
+
+## A web server
+
+One endpoint starts a run and streams the reply, and another one stops it:
+
+<Example python="web.py" typescript="web.ts" name="web" />
+
+<Py>It uses [FastAPI](https://fastapi.tiangolo.com).</Py><Ts>The functions take and return the web's standard `Request` and `Response`, so you can call them from the routes of most frameworks.</Ts> Before you use this, check that the user may write in this thread, and that [no other run works in it](#one-run-at-a-time). If your tools ask for approval, look for [open interrupts](human-in-the-loop.mdx#in-a-web-app) when the reply has ended.
+
+### When people close the page
+
+That isn't a stop. Many web frameworks cancel the request then, and a graph that runs inside it is cut off in the middle. In the example, the graph runs <Py>in a task of its own</Py><Ts>on its own</Ts>, and the request only reads from it. So the reply is there when the user comes back. If you'd rather end the run, call <Api name="astop" />.
+
+## One run at a time
+
+Wait until a run has ended before you start the next one in the same thread. If you stop it from another server, [`astop` can wait for that](stopping.mdx#wait-until-the-run-has-ended). LangGraph doesn't check this, and two runs at once can lose messages, with or without this package.
+
+If you start a second one anyway, it first checks whether the other one still works. If it does, the second one fails with <Api name="ThreadBusy" /> after about 2 seconds, before its first model or tool call. If the other one's server has died, the second one starts after 6 seconds.
+
+:::warning
+
+This catches mistakes, but **it isn't a lock**. Two runs that start within the same few milliseconds can miss each other. If that can happen in your app, use a lock for each thread, for example in Redis or Postgres.
+
+:::
+
+### When you replace a server
+
+If a server hangs, its last save can still reach the database after the next run has started, and break the thread. This is rare. Make sure that the old process has really ended, and wait a few seconds before you start the next run in its threads.
+
+## After a crash
+
+If a server dies, the thread is still there, up to the last step that was saved. But if a tool was working at that moment, nobody knows how far it got. An email may have been sent or not.
+
+If LangGraph continues such a run, **it runs that tool again from its start**, with or without this package. <Py>[LangGraph's guide](https://docs.langchain.com/oss/python/langgraph/fault-tolerance#retry-boundaries-and-idempotency)</Py><Ts>[LangGraph's guide](https://docs.langchain.com/oss/javascript/langgraph/fault-tolerance#retry-boundaries-and-idempotency)</Ts> explains why, and gives the same advice as here. It's best if all your tools can run twice. How you continue depends on them:
+
+| Your tools | Continue with | The tool that was working |
+|---|---|---|
+| Can run twice without harm, such as a search | [<Py>`acarry_on`</Py><Ts>`carryOn`</Ts>](#continue-where-it-left-off) | Runs again |
+| Some can't | The same, and [list them](#tools-that-you-cant-change) in <Py>`never_rerun`</Py><Ts>`neverRerun`</Ts> | Only runs again if it isn't in the list |
+| Can't | [A new message](#continue-with-a-new-message) | Doesn't run again |
+
+When a tool doesn't run again, the model reads that it may or may not have taken effect. Whichever way you continue, the new run [first makes sure](#one-run-at-a-time) that the old one is dead, so it can start a few seconds late.
+
+### Make a tool safe to run twice
+
+Give each thing that the tool does a key, and look it up before you do it again. **Take the key from your own data,** such as the number of an invoice:
+
+<Example python="emails.py" typescript="emails.ts" name="tool" />
+
+`send` is your own function that sends the email. For `store`, use one of LangGraph's <Py>[stores](https://docs.langchain.com/oss/python/langgraph/stores)</Py><Ts>[stores](https://docs.langchain.com/oss/javascript/langgraph/stores)</Ts> that saves to your database, or a table of your own.
+
+If the tool finds `sending`, an earlier try didn't finish, and the email may or may not have gone out. **If your email service can tell you, ask it there,** and only ask the user if it can't.
+
+Some services take a key with each request, and ignore a second one with the same key. [Resend](https://resend.com/docs/dashboard/emails/idempotency-keys) does that for emails, for 24 hours. Then you don't need a store. It also helps if the same invoice can be sent from two places at the same moment, which the example doesn't prevent.
+
+**If you have no such key,** use the id of the tool call: <Py>add `call_id: Annotated[str, InjectedToolCallId]` to the arguments of the tool</Py><Ts>it's `toolCallId` in the second argument of the tool</Ts>. It's the same when LangGraph runs a call again, but not when the model tries again. It also needs `durability="sync"`.
+
+### Save each step before the next one
+
+By default, LangGraph saves in the background while the next step already runs. In rare cases, a crash then loses the model's reply although its tool has done its work. The model is asked again, and its new call has a new id.
+
+With <Py>`graph.astream(input, config, durability="sync")`</Py><Ts>`graph.stream(input, { ...config, durability: "sync" })`</Ts>, LangGraph waits until each step is saved. Use it for agents with tools that must not run twice. Each step then takes as long as your database needs to save it.
+
+### Tools that you can't change
+
+Some tools come from somewhere else, such as an MCP server. If one of them must not run twice, give its name to the middleware:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langgraph_stoppable.middleware import StoppableMiddleware
+
+StoppableMiddleware(saver, never_rerun=["send_email"])
+```
+
+In your own graph, pass it to `atool_call`, for example with [`functools.partial`](https://docs.python.org/3/library/functools.html#functools.partial): `ToolNode(tools, awrap_tool_call=partial(atool_call, never_rerun=["send_email"]))`.
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { stoppableMiddleware } from "langgraph-stoppable/middleware";
+
+stoppableMiddleware({ checkpointer, neverRerun: ["send_email"] });
+```
+
+In your own graph, pass it to `stoppableTools(tools, { neverRerun: ["send_email"] })`.
+
+</TabItem>
+</Tabs>
+
+If the server dies while `send_email` may have been working, <Api name="carry_on" /> doesn't run it again. If it was still waiting for approval, it runs once the user approves it.
+
+- **The email may not have gone out.** It's best if the model has a tool to check that. Otherwise it can ask the user.
+- **You need [`durability="sync"`](#save-each-step-before-the-next-one),** and you have to continue with <Api name="carry_on" /> or <Api name="resume" />. With <Py>`None`</Py><Ts>`null`</Ts>, LangGraph runs the tool again.
+- **It needs your database.** If the run can't save that the tool starts, the tool doesn't start, and the run fails.
+- **If a tool starts a subagent,** put the name of that tool in the list. The subagent may start again from the beginning, and then its calls are new ones.
+
+You can also let the tool only put the email in a queue, and let a worker of your own send it and ignore duplicates. It still needs a key to recognize those.
+
+### Continue where it left off
+
+Use <Api name="carry_on" /> for the input, instead of <Py>`None`</Py><Ts>`null`</Ts>:
+
+<Example python="approvals.py" typescript="approvals.ts" name="carry_on" />
+
+Without it, LangGraph can ask again for an approval that the user has already given, and a run that the user had stopped would continue. With it, a stopped run only saves that it was stopped, and ends.
+
+- **Hold the thread's lock around all of this.** A decision whose tool is still working looks like one that got lost, so without the lock the tool could run twice.
+- **Check `state.tasks`, not `state.next`,** which can be empty though the run isn't done.
+
+### After a planned shutdown
+
+LangGraph can also <Py>[end a run between two steps](https://docs.langchain.com/oss/python/langgraph/fault-tolerance#graceful-shutdown)</Py><Ts>[end a run between two steps](https://docs.langchain.com/oss/javascript/langgraph/fault-tolerance#graceful-shutdown)</Ts>, for example before a deployment: call <Py>`request_drain()`</Py><Ts>`requestDrain()`</Ts> on the run's `Stop`. Continue with <Api name="carry_on" /> in the same way. Tools that hadn't started run then, also those in <Py>`never_rerun`</Py><Ts>`neverRerun`</Ts>.
+
+Don't send a new message instead. If the run hadn't begun its first step yet, LangGraph then drops the message that started it.
+
+### Continue with a new message
+
+Send a message as you always do, from the user or from your app, such as "The server was restarted. Check what is done, and then go on." Tools that had finished keep their results. If the user had just approved something and the tool wasn't done yet, that approval is gone, and the model may ask for it again.
+
+### What is lost
+
+Text that was on the screen and not saved yet, and what a subgraph did in that turn. Without [`durability="sync"`](#save-each-step-before-the-next-one), the last steps can be lost too. With `durability="exit"`, the whole turn is lost, also the user's message, and there is nothing to continue.
+
+<Py>Don't use `durability="exit"` with deepagents in a sync graph. In rare cases, LangGraph then loses results of tools that had finished when a run fails, also without this package.</Py>
+
+## When you shut down a server
+
+Before a deploy, the model or tool that works should finish, and another server should do the rest. <Api name="Stop" /> has LangGraph's <Py>`request_drain()`</Py><Ts>`requestDrain()`</Ts> for that:
+
+| | `stop()` | <Py>`request_drain()`</Py><Ts>`requestDrain()`</Ts> |
+|---|---|---|
+| For | A user who wants the agent to stop | A server that shuts down |
+| The model or tool that works | Is cut off | Finishes |
+| The run | Is over | Continues later |
+| The stream | Ends normally | Raises LangGraph's `GraphDrained`, unless that was the last step |
+
+Keep the <Api name="Stop" /> of each run, and drain them all when the server is told to end:
+
+<Example python="shutdown.py" typescript="shutdown.ts" name="shutdown" />
+
+On the other server, [continue where it left off](#continue-where-it-left-off). If a step takes longer than your platform waits, it's cut off as in a crash, and <Py>`continue_later`</Py><Ts>`continueLater`</Ts> isn't called. So also look for runs that nobody continued.

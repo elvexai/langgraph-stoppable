@@ -1,0 +1,23 @@
+# Optional: `uvx pre-commit install`. CI checks the same things anyway. These are only the fast ones, with the commands of CI and
+# the versions in uv.lock and package-lock.json. They look at all files, because that takes less than a second.
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run --directory python ruff check --fix ..
+        language: system
+        types_or: [python, pyi, markdown, toml]
+        pass_filenames: false
+      - id: ruff-format
+        name: ruff format
+        entry: uv run --directory python ruff format ..
+        language: system
+        types_or: [python, pyi, markdown, toml]
+        pass_filenames: false
+      - id: biome
+        name: biome
+        entry: npm --prefix js run --silent format
+        language: system
+        files: ^js/
+        pass_filenames: false
