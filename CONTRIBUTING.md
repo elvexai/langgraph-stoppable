@@ -79,11 +79,7 @@ At the end, they show how many tokens they used and what that cost. On GitHub, i
 it, because then the providers don't say what they used.
 
 **The models** are in [`scripts/models.json`](scripts/models.json): from each lab the newest one that costs at most $10 for a million output tokens.
-The weekly run fails when there is a newer one. Then run this, and the integration tests:
-
-```bash
-python3 scripts/models.py
-```
+`python3 scripts/models.py` brings them up to date. That's part of [preparing a release](#releases).
 
 Models and prices come from [models.dev](https://models.dev). To try another model once, set `STOPPABLE_ANTHROPIC_MODEL`,
 `STOPPABLE_OPENAI_MODEL` or `STOPPABLE_GEMINI_MODEL`.
@@ -143,15 +139,16 @@ A release publishes one of the two packages. **The same number means the same be
 If a change is only for one language, release only that package. The other one leaves that number out, so `0.1.0a4` can come right after `0.1.0a2`.
 
 1. For Python, change the version in `python/pyproject.toml`, and run `uv lock` there. For TypeScript, run `npm version --no-git-tag-version 0.1.0-alpha.2` in `js/`.
-2. Add what changed to [`CHANGELOG.md`](CHANGELOG.md). In `docs/`, run `npm run new-version 0.1` with the minor version, which [freezes the docs](docs/README.md#versions) for this release. Commit both, and merge.
-3. Start [`release.yml`](.github/workflows/release.yml) with `publish`. It checks that CI has passed for that commit, runs the integration tests, and then publishes:
+2. Run `python3 scripts/models.py`, so that the integration tests use the newest models. If a new one causes trouble that can wait, put the old one back in `scripts/models.json` for this release.
+3. Add what changed to [`CHANGELOG.md`](CHANGELOG.md). In `docs/`, run `npm run new-version 0.1` with the minor version, which [freezes the docs](docs/README.md#versions) for this release. Commit all of this, and merge.
+4. Start [`release.yml`](.github/workflows/release.yml) with `publish`. It checks that CI has passed for that commit, runs the integration tests, and then publishes:
 
    ```bash
    gh workflow run release.yml -f package=python -f publish=true
    ```
 
-4. Tag the commit, such as `python-v0.1.0a1`. The tag is only for people, and starts nothing. It can't be moved or deleted later.
-5. Publish the docs: `gh workflow run docs.yml`.
+5. Tag the commit, such as `python-v0.1.0a1`. The tag is only for people, and starts nothing. It can't be moved or deleted later.
+6. Publish the docs: `gh workflow run docs.yml`.
 
 Without `publish`, it only runs the integration tests. With it, **somebody has to approve** on the page of the run before anything is published. The top of `release.yml` says what has to be set up once.
 
