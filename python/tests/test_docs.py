@@ -24,6 +24,7 @@ from fakes import Scripted, ai, problem, tc
 from helpers import CONFIG, until
 from langgraph_stoppable import Stop, ThreadBusy, aopen_interrupts, aresume, astop, current_stop, mark_of, stopped
 from langgraph_stoppable.middleware import StoppableMiddleware, deepagents_middleware
+from test_providers import CASES, Server
 
 sys.path.append(str(Path(__file__).parent.parent.parent / "docs"))
 
@@ -38,6 +39,7 @@ from examples import (
     subagents,
     sync,
     sync_tools,
+    tokens,
     web,
 )
 
@@ -73,6 +75,25 @@ async def test_agent():
     assert "fine" in "".join([t async for t in agent.send(graph, "1", "b", "go on")])
     await asyncio.sleep(0.01)
     assert len(asyncio.all_tasks()) == 1  # nobody listens any more
+
+
+async def test_counts_tokens():
+    make, script, _ = CASES["responses"]
+    async with Server() as server:
+        graph = build_agent(make(server.url), [], InMemorySaver())
+        server.reset([list(script(1, []))], 999)
+        assert await tokens.send(graph, "1", "hi", Stop()) == (5, 5), "what the provider said"
+        events = list(script(2, []))
+        server.reset([events], len(events) - 2)  # all of the text, but not the end
+        control = Stop()
+        run = asyncio.create_task(tokens.send(graph, "2", "x" * 400, control))
+        await server.dry.wait()
+        await asyncio.sleep(0.05)
+        control.stop()
+        input, output = await run
+    messages = (await graph.aget_state({"configurable": {"thread_id": "2"}})).values["messages"]
+    assert messages[1].text and not messages[1].usage_metadata, "a stop loses the numbers"
+    assert 100 <= input <= 110 and output == round(len(messages[1].text) / 4) > 0
 
 
 async def test_stop_before_the_run_begins():
