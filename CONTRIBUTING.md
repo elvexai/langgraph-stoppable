@@ -86,7 +86,7 @@ Models and prices come from [models.dev](https://models.dev). To try another mod
 
 ## Pull requests
 
-- **The title starts with what kind of change it is:** `chore:`, `fix:`, `bug:`, `improvement:` or `feature:`, such as `fix: Keep the last word after a stop`. It becomes the commit on `main`.
+- **The title starts with what kind of change it is:** `chore:`, `fix:`, `bug:`, `improvement:` or `feature:`, preferably with the area, such as `fix(python): Keep the last word after a stop`. It becomes the commit on `main`. The area is optional. The usual ones are `python`, `js`, `docs` and `ci`, but any lowercase name without spaces works. [`AGENTS.md`](AGENTS.md#code-and-docs) says when to use which type.
 - **A fix comes with a test** that fails without it.
 - **Both languages behave the same.** If one can't, [`limitations.mdx`](docs/content/limitations.mdx) says why.
 - **Texts that the model reads, marks and message ids stay as they are.** They are saved in people's databases, so a change breaks old conversations.
