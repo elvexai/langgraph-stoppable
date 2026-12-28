@@ -195,6 +195,53 @@ describe("a new message", () => {
     },
   );
 
+  test("after a tool of a shared task asked like middleware", async () => {
+    const paid: string[] = [];
+    const work = async ({ n }: { n: string }) => {
+      if (n === "a") return String(paid.push(n));
+      await sleep(20); // until the other one has paid
+      return interrupt({ actionRequests: [{ name: "pay" }] }) as string;
+    };
+    const pay = tool(work, { name: "pay", schema: z.object({ n: z.string() }) });
+    const model = new Scripted({ turns: [ai("", tc("pay", { n: "a" }), tc("pay", { n: "b" })), ai("fine")] });
+    const graph = ownGraph("own toolnode", model, [pay], new MemorySaver(), 5000) as unknown as Runs;
+    await graph.invoke(say(), CONFIG);
+    expect(paid).toEqual(["a"]);
+    expect(await afterANewMessage(graph)).toEqual(["unfinished", "unfinished"]);
+  });
+
+  // The interrupt is of the other node, so it says nothing about the tool
+  test.each(["the call", "the conversation"])("while a node beside a crashed tool waits, sent %s", async (sent) => {
+    const saver = new Mortal();
+    const model = new Scripted({ turns: [ai("", tc("pay")), ai("fine")] });
+    const graph = new StateGraph(MessagesAnnotation)
+      .addNode("llm", async (state) => ({
+        messages: await reply((messages, config) => model.invoke(messages, config), state.messages, {
+          checkpointer: saver,
+        }),
+      }))
+      .addNode("gate", () => interrupt("go on?") as Record<string, never>)
+      .addNode("work", async () => {
+        await sleep(50); // until the interrupt is saved
+        saver.dead = true;
+        throw new Error("crash");
+      })
+      .addEdge(START, "llm")
+      .addConditionalEdges(
+        "llm",
+        (state) => {
+          const calls = (state.messages.at(-1) as AIMessage).tool_calls ?? [];
+          const send = calls.map((c) => new Send("work", sent === "the call" ? { ...state, lg_tool_call: c } : state));
+          return calls.length ? ["gate", ...send] : END;
+        },
+        ["gate", "work", END],
+      )
+      .compile({ checkpointer: saver }) as unknown as Runs;
+    await expect(graph.invoke(say(), CONFIG)).rejects.toThrow("crash");
+    saver.dead = false;
+    expect(await afterANewMessage(graph)).toEqual(["unfinished"]);
+  });
+
   test("after a decision whose run never showed up: nobody knows how far it got", async () => {
     const { graph } = bank(["a", "b"]);
     const ids = await ask(graph);

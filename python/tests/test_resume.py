@@ -357,6 +357,53 @@ async def test_a_new_message_after_an_interrupt_that_only_looks_like_one_of_midd
     assert await after_a_new_message(graph) == ["unfinished"]
 
 
+async def test_a_new_message_after_a_tool_of_a_shared_task_asked_like_middleware():
+    paid = []
+
+    @tool
+    async def pay(n: str) -> str:
+        "p"
+        if n == "b":
+            await asyncio.sleep(0.02)  # until the other one has paid
+            return interrupt({"action_requests": [{"name": "pay"}]})
+        paid.append(n)
+        return "paid"
+
+    model = Scripted(turns=[ai("", tc("pay", n="a"), tc("pay", n="b")), ai("fine")], seen=[])
+    graph = own_graph("own toolnode", model, [pay], InMemorySaver(), 5)
+    await graph.ainvoke({"messages": [HumanMessage("hi")]}, CONFIG)
+    assert paid == ["a"] and await after_a_new_message(graph) == ["unfinished", "unfinished"]
+
+
+@pytest.mark.parametrize("sent", ["the call", "the conversation"])
+async def test_a_new_message_while_a_node_beside_a_crashed_tool_waits(sent):
+    """The interrupt is of the other node, so it says nothing about the tool."""
+    saver, model = Mortal(), Scripted(turns=[ai("", tc("pay")), ai("fine")], seen=[])
+
+    async def llm(state):
+        return {"messages": await areply(model.ainvoke, state["messages"], saver=saver)}
+
+    async def gate(state):
+        interrupt("go on?")
+
+    async def work(state):
+        await asyncio.sleep(0.05)  # until the interrupt is saved
+        saver.dead = True
+        raise Crash
+
+    def both(state):
+        calls = state["messages"][-1].tool_calls
+        return ["gate", *[Send("work", c if sent == "the call" else state) for c in calls]] if calls else END
+
+    graph = StateGraph(MessagesState).add_node("llm", llm).add_node("gate", gate).add_node("work", work)
+    graph.add_edge(START, "llm").add_conditional_edges("llm", both, ["gate", "work", END])
+    graph = graph.compile(checkpointer=saver)
+    with pytest.raises(Crash):
+        await graph.ainvoke({"messages": [HumanMessage("hi")]}, CONFIG)
+    saver.dead = False
+    assert await after_a_new_message(graph) == ["unfinished"]
+
+
 async def test_each_tool_only_saves_its_own_approval():
     saved = []
 

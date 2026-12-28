@@ -210,6 +210,7 @@ function turnsOf(messages: readonly BaseMessage[]): Turn[] | undefined {
 
 const INTERNAL = /^(__|branch:)/; // what LangGraph writes for itself
 const NEXT = /^branch:to:/; // the start of the channel that starts a node
+const MIDDLEWARE = ".after_model"; // the end of the name of the nodes where LangChain's middleware asks
 
 type Saved = NonNullable<Awaited<ReturnType<BaseCheckpointSaver["getTuple"]>>>;
 type Checkpoint = Saved["checkpoint"];
@@ -279,25 +280,29 @@ function whoWaits(
     }),
   );
   const wentOn = new Set(writes.flatMap(([task, channel]) => (channel === INTERRUPT ? [] : [task])));
-  // If a subagent asked, it may have done something before that. Its interrupts have ids of its own
-  const next = Object.keys(checkpoint.channel_versions).map((channel) => channel.replace(NEXT, ""));
-  const nodes = new Set([...sends.map((send) => send.node), ...next]);
+  // Only an interrupt of the tool's own task counts, or one of the middleware that runs before the tools. Not one of a
+  // node beside them. Nor of a subagent, which may have done something before it asked
+  const after = new Set(
+    Object.keys(checkpoint.channel_versions).flatMap((c) => (NEXT.test(c) ? [c.replace(NEXT, "")] : [])),
+  );
+  const nodes = started.length
+    ? new Set(sends.flatMap(({ node }) => (node !== undefined && !after.has(node) ? [node] : [])))
+    : new Set([...after].filter((node) => node.endsWith(MIDDLEWARE)));
   const still = asked.filter(({ task, its }) => {
     if (wentOn.has(task)) return false;
     const own = new Set([...nodes].map((node) => interruptId(`${node}:${task}`)));
     return its.every(({ id }) => id !== undefined && own.has(id) && !given.has(id));
   });
   if (started.length) {
-    // Nothing says which task has which call. So everything that is left has to wait
+    // Nothing says which task has which call. So each has to have one, and everything that is left has to wait
     const left = started.filter((id) => !found.has(id));
-    return new Set(sent.every((id) => id !== undefined) && still.length === left.length ? left : []);
+    return new Set(new Set(started).size === sent.length && still.length === left.length ? left : []);
   }
-  // LangChain's middleware asks before any tool starts, and says which ones it asks about
   const names = new Set(still.flatMap(({ its }) => its.flatMap(({ value }) => askedAbout(value))));
   return new Set([...wanted].flatMap(([id, name]) => (names.has(name) ? [id] : [])));
 }
 
-/** The names of the tools that LangChain's middleware asked about. Other interrupts can hold anything. */
+/** The names of the tools that LangChain's middleware asked about. That of another package can ask in any way. */
 function askedAbout(value: unknown): unknown[] {
   const actions = (value as { actionRequests?: unknown } | null | undefined)?.actionRequests;
   return Array.isArray(actions) ? actions.map((action) => action?.name) : [];
@@ -321,13 +326,12 @@ export function interruptId(namespace: string): string | undefined {
   return undefined;
 }
 
-/** The id of the tool call that a `ToolNode` got with a `Send`. `undefined` if there isn't exactly one. */
+/** The id of the tool call in a `Send`. `undefined` for a whole state, which doesn't say what the node does with it. */
 function sentCall(args: unknown): string | undefined {
   if (typeof args !== "object" || args === null) return undefined;
-  if ("lg_tool_call" in args) return (args.lg_tool_call as { id?: string }).id; // from `createAgent`
-  const messages: unknown = "messages" in args ? args.messages : args;
-  const calls = Array.isArray(messages) ? callsOf(messages.findLast((m) => AIMessage.isInstance(m))) : [];
-  return calls.length === 1 ? calls[0]?.id : undefined;
+  const call: unknown = "lg_tool_call" in args ? args.lg_tool_call : args; // `createAgent` sends the state with it
+  if (typeof call !== "object" || call === null || !("id" in call)) return undefined;
+  return typeof call.id === "string" ? call.id : undefined;
 }
 
 function withId(message: ToolMessage, id: string): ToolMessage {

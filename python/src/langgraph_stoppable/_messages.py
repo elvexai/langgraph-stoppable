@@ -325,19 +325,20 @@ class _Saved:
         given = {value["id"] for _, channel, value in writes if channel == GIVEN}
         given |= {value for _, channel, value in writes if channel == GIVEN_ELSEWHERE}
         went_on = {task for task, channel, _ in writes if channel != INTERRUPT}
-        # If a subagent asked, it may have done something before that. Its interrupts have ids of its own
-        nodes = {s.node for s in sends} | {c.removeprefix(_NEXT) for c in checkpoint["channel_versions"]}
+        # Only an interrupt of the tool's own task counts, or one of the middleware that runs before the tools. Not one
+        # of a node beside them. Nor of a subagent, which may have done something before it asked
+        after = {c.removeprefix(_NEXT) for c in checkpoint["channel_versions"] if c.startswith(_NEXT)}
+        nodes = {s.node for s in sends} - after if started else {n for n in after if n.endswith(_MIDDLEWARE)}
         still = [
             its
             for task, its in asked.items()
             if task not in went_on and {i.id for i in its} <= {interrupt_id(f"{n}:{task}") for n in nodes} - given
         ]
         if started:
-            # Nothing says which task has which call. So everything that is left has to wait
+            # Nothing says which task has which call. So each has to have one, and everything that is left has to wait
             left = started - self.found.keys()
-            alone = all(len(calls) == 1 for calls in sent)
+            alone = len(started) == len(sent) and all(len(calls) == 1 for calls in sent)
             return frozenset(left) if alone and len(still) == len(left) else frozenset()
-        # LangChain's middleware asks before any tool starts, and says which ones it asks about
         names = {name for its in still for i in its for name in _asked_about(i.value)}
         return frozenset(c for c, name in self._names.items() if name in names)
 
@@ -348,14 +349,14 @@ def interrupt_id(namespace: str) -> str:
 
 
 def _asked_about(value: object) -> list[str]:
-    """The names of the tools that LangChain's middleware asked about. Other interrupts can hold anything."""
+    """The names of the tools that LangChain's middleware asked about. That of another package can ask in any way."""
     actions = value.get("action_requests") if isinstance(value, dict) else None
     names = [a.get("name") for a in actions if isinstance(a, dict)] if isinstance(actions, list) else []
     return [name for name in names if isinstance(name, str)]
 
 
 def _sent_calls(send: Any) -> list[dict[str, Any]]:
-    """The tool calls that a `ToolNode` got with a `Send`."""
+    """The tool calls in a `Send`. None if it has a whole state, which doesn't say what the node does with it."""
     arg = send.arg
     if isinstance(arg, dict):
         arg = [arg.get("tool_call", arg)]
@@ -364,3 +365,4 @@ def _sent_calls(send: Any) -> list[dict[str, Any]]:
 
 _INTERNAL = ("__", "branch:")  # what LangGraph writes for itself
 _NEXT = "branch:to:"  # the start of the channel that starts a node
+_MIDDLEWARE = ".after_model"  # the end of the name of the nodes where LangChain's middleware asks
