@@ -157,9 +157,11 @@ jobs:
           if-no-files-found: error
 
   # Both wait for everything, so that one approval is enough, and a failed test or build of one package keeps the other one back.
-  # The jobs of a package that wasn't asked for are skipped, which is no failure
+  # They ask for "success", because a job that takes too long counts as cancelled, not as failed
   publish-python:
-    if: ${{ !failure() && !cancelled() && inputs.publish && inputs.package != 'typescript' }}
+    if: >-
+      ${{ !cancelled() && inputs.publish && needs.integration-python.result == 'success' && needs.check-python.result == 'success'
+      && (inputs.package == 'python' || (needs.integration-typescript.result == 'success' && needs.build-typescript.result == 'success')) }}
     needs: [integration-python, integration-typescript, build-python, check-python, build-typescript]
     runs-on: ubuntu-latest
     environment: release
@@ -174,7 +176,9 @@ jobs:
       - run: uv publish --trusted-publishing always
 
   publish-typescript:
-    if: ${{ !failure() && !cancelled() && inputs.publish && inputs.package != 'python' }}
+    if: >-
+      ${{ !cancelled() && inputs.publish && needs.integration-typescript.result == 'success' && needs.build-typescript.result == 'success'
+      && (inputs.package == 'typescript' || (needs.integration-python.result == 'success' && needs.check-python.result == 'success')) }}
     needs: [integration-python, integration-typescript, build-python, check-python, build-typescript]
     runs-on: ubuntu-latest
     environment: release
