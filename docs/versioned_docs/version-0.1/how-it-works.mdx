@@ -79,6 +79,6 @@ LangGraph's <Py>[`RunControl`](https://reference.langchain.com/python/langgraph/
 |---|---|---|
 | Ends a model or tool that's working | No, it waits for them | Yes |
 | Can be reached from another server | No, it's an object in memory | Yes, through the checkpointer |
-| Afterwards | The run is paused, and meant to continue later | The turn is over, and the next message can come |
+| Afterwards | The run is paused, and meant to continue later. If a tool was about to start, its call has no result yet, and providers refuse a new message | The turn is over, and the next message can come |
 
 <Py>[`Stop`](./reference/python.md#stop)</Py><Ts>[`Stop`](./reference/typescript/index.md#stop-1)</Ts> **is** a <Py>[`RunControl`](https://reference.langchain.com/python/langgraph/runtime/RunControl)</Py><Ts>[`RunControl`](https://reference.langchain.com/javascript/langchain-langgraph/index/RunControl)</Ts>, with these added. That's why you pass it as `control` too: LangGraph hands that to every node, tool and subgraph, so all of them see the same stop.

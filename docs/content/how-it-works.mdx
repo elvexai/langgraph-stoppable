@@ -79,6 +79,6 @@ LangGraph's <Api name="RunControl" /> is made for shutting down a server: it ask
 |---|---|---|
 | Ends a model or tool that's working | No, it waits for them | Yes |
 | Can be reached from another server | No, it's an object in memory | Yes, through the checkpointer |
-| Afterwards | The run is paused, and meant to continue later | The turn is over, and the next message can come |
+| Afterwards | The run is paused, and meant to continue later. If a tool was about to start, its call has no result yet, and providers refuse a new message | The turn is over, and the next message can come |
 
 <Api name="Stop" /> **is** a <Api name="RunControl" />, with these added. That's why you pass it as `control` too: LangGraph hands that to every node, tool and subgraph, so all of them see the same stop.

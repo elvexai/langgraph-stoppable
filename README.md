@@ -11,15 +11,23 @@ There are two packages with the same functions. Each README has a short example:
 
 ## Why not just cancel the run?
 
-Because the next message then goes wrong. Here is the same agent with and without this package.
+Because the next message then goes wrong. LangGraph's own `RunControl` doesn't help either: it's made for shutting down servers, and only stops between two steps.
+
+| | Stops right away | Keeps what was done | The next message works |
+|---|---|---|---|
+| Cancel the run | ✓ | ✗ | Only if no tool was working |
+| LangGraph's `RunControl` | ✗ Waits for the model and the tools | ✓ | Only if no tool was about to start |
+| **langgraph-stoppable** | **✓** | **✓** | **✓** |
+
+Here is the same agent, stopped in all three ways.
 
 **You stop it while it writes.** The text you saw stays, and the agent knows what it said:
 
-![After the user stops a reply, plain LangGraph has lost the text and the agent asks what Saturday was. With langgraph-stoppable, the text is saved and the agent changes only Sunday.](docs/static/examples/writing.png)
+![After the user stops a reply, cancelling has lost the text, and the agent asks what Saturday was. RunControl lets the model write to the end. With langgraph-stoppable, the text up to the stop is saved, and the agent changes only Sunday.](docs/static/examples/writing.png)
 
-**You stop it while tools work.** Finished tools keep their results, and the agent knows which ones were cut off:
+**You stop it while tools work.** Booking a flight takes a while, and nobody wants to pay twice. Finished tools keep their results, and the agent knows which ones were cut off:
 
-![After the user stops two emails, plain LangGraph has lost both results and gets no reply. With langgraph-stoppable, the agent knows that one was sent and that the other may have been.](docs/static/examples/tools.png)
+![The user stops while the agent books two flights. Cancelling has lost both results, and the user gets no reply. With RunControl, the second flight is booked anyway. With langgraph-stoppable, the agent knows that one is booked and that the other may be.](docs/static/examples/tools.png)
 
 **You write something instead of approving a tool.** The conversation goes on:
 
