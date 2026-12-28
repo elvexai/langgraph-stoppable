@@ -2,6 +2,7 @@
 
 import { AIMessage, type BaseMessage, HumanMessage } from "@langchain/core/messages";
 import type { StructuredToolInterface } from "@langchain/core/tools";
+import { FakeListChatModel } from "@langchain/core/utils/testing";
 import { InMemoryStore, MemorySaver, MessagesAnnotation, START, StateGraph } from "@langchain/langgraph";
 import { createAgent, humanInTheLoopMiddleware, type ReactAgent, tool } from "langchain";
 import { currentStop, markOf, openInterrupts, resume, Stop, stop } from "langgraph-stoppable";
@@ -16,9 +17,10 @@ import { invoiceTool } from "./examples/emails.js";
 import * as queueing from "./examples/queueing.js";
 import * as shutdown from "./examples/shutdown.js";
 import * as subagents from "./examples/subagents.js";
+import * as tokens from "./examples/tokens.js";
 import * as web from "./examples/web.js";
 import { ai, problem, Scripted, type Turn, tc } from "./fakes.js";
-import { CONFIG, messagesOf, type Runs, say, until } from "./helpers.js";
+import { CONFIG, messagesOf, type Runs, SLOW, say, until } from "./helpers.js";
 
 const answers: string[] = []; // what the user types
 vi.mock("node:readline/promises", () => ({
@@ -202,6 +204,32 @@ describe("after a crash", () => {
       newMessage ? [1, "Stopped before it finished. It may or may not have taken effect."] : [2, "worked"],
     );
   });
+});
+
+test("counts tokens", async () => {
+  const control = new Stop();
+  const model = new Scripted({ turns: [ai("fine"), ai(SLOW)], delay: 2 });
+  const graph = buildAgent(model, [], new MemorySaver());
+  const whole = await tokens.send(graph as unknown as ReactAgent, "2", "x".repeat(400), new Stop());
+  expect(whole, "what the provider said").toEqual({ input: 1, output: 1 });
+  model.fields.at = [6, () => control.stop()];
+  const { input, output } = await tokens.send(graph as unknown as ReactAgent, "1", "x".repeat(400), control);
+  const reply = (await read(graph))[1] as AIMessage;
+  expect(reply.text).toMatch(/^one two three/);
+  expect(reply.usage_metadata, "a stop loses the numbers").toBeUndefined();
+  expect(input).toBeGreaterThanOrEqual(100);
+  expect(input).toBeLessThanOrEqual(110);
+  expect(output).toBe(Math.round(reply.text.length / 4));
+});
+
+test("counts tokens of a provider that sends no numbers", async () => {
+  const model = new FakeListChatModel({ responses: ["a complete reply"] });
+  model.disableStreaming = true;
+  const checkpointer = new MemorySaver();
+  const graph = createAgent({ model, tools: [], middleware: [stoppableMiddleware({ checkpointer })], checkpointer });
+  const { input, output } = await tokens.send(graph as unknown as ReactAgent, "1", "hi", new Stop());
+  expect(input).toBeGreaterThan(0);
+  expect(output).toBe("a complete reply".length / 4);
 });
 
 // The step that works ends, and another server goes on after it. Unless the user had stopped the run.
