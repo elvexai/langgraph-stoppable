@@ -86,7 +86,7 @@ Models and prices come from [models.dev](https://models.dev). To try another mod
 
 ## Pull requests
 
-- **The title starts with what kind of change it is:** `chore:`, `fix:`, `bug:`, `improvement:` or `feature:`, such as `fix: Keep the last word after a stop`. It becomes the commit on `main`.
+- **The title starts with what kind of change it is:** `chore:`, `fix:`, `bug:`, `improvement:` or `feature:`, preferably with the area, such as `fix(python): Keep the last word after a stop`. It becomes the commit on `main`. [Which type to use](#the-title) is below.
 - **A fix comes with a test** that fails without it.
 - **Both languages behave the same.** If one can't, [`limitations.mdx`](docs/content/limitations.mdx) says why.
 - **Texts that the model reads, marks and message ids stay as they are.** They are saved in people's databases, so a change breaks old conversations.
@@ -99,6 +99,21 @@ Models and prices come from [models.dev](https://models.dev). To try another mod
 Copilot can review a pull request, too.
 [`copilot-instructions.md`](.github/copilot-instructions.md) says what it looks for, and
 [`copilot-setup-steps.yml`](.github/workflows/copilot-setup-steps.yml) installs what it needs to run the tests.
+
+### The title
+
+| Type | When | Example |
+|---|---|---|
+| `feature` | People who use the packages can do something new | `feature(js): Stop a run from another process` |
+| `improvement` | Something that the packages already do gets better, such as faster, clearer or easier to use | `improvement(python): Save a stopped reply faster` |
+| `fix` | The packages did something wrong, and now they don't | `fix(python): Keep the last word after a stop` |
+| `bug` | The same as `fix`. Prefer `fix` | `bug(js): Keep the last word after a stop` |
+| `chore` | Everything that doesn't change what the packages do: tests, CI, tooling, dependencies for development, releases and docs | `chore(ci): Repair the weekly run` |
+
+- **Would somebody who installs the package notice a difference?** If not, it's a `chore`, also when it repairs something, such as a broken test or workflow.
+- **If a pull request does several things,** use the type of the most important one for users: `feature`, then `fix`, then `improvement`, then `chore`.
+
+The area is optional, but it helps. The usual ones are `python`, `js`, `docs` and `ci`. Any other name works too, in lowercase and without spaces.
 
 ### Set up once
 

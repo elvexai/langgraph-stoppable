@@ -47,7 +47,7 @@ After a change to how stops, repairs or approvals work, also run the random conv
 ## Code and docs
 
 - A fix comes with a test that fails without it.
-- The title of a pull request starts with `chore:`, `fix:`, `bug:`, `improvement:` or `feature:`. Never force-push `main`.
+- The title of a pull request starts with `chore:`, `fix:`, `bug:`, `improvement:` or `feature:`, preferably with the area, such as `fix(python): Keep the last word`. `fix` is only for the packages themselves, and fixes to tests and tooling are `chore`: see [which type to use](CONTRIBUTING.md#the-title). Never force-push `main`.
 - Types are exact. No `Any` in public signatures where a real type exists, and no `any` in TypeScript.
 - Users need the docs and `CHANGELOG.md` to match what they see, so change them together with the code.
 - Write docs in short, plain sentences for somebody who reads about this for the first time. Say which functions in an example are the reader's own.

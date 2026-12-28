@@ -12,7 +12,8 @@ jobs:
       - env:
           TITLE: ${{ github.event.pull_request.title }} # never inside "run", because anybody can write it
         run: |
-          if [[ ! "$TITLE" =~ ^(chore|fix|bug|improvement|feature):\ [^[:space:]] ]]; then
-            echo "::error::Start the title with chore:, fix:, bug:, improvement: or feature:, such as \"fix: Keep the last word\""
+          pattern='^(chore|fix|bug|improvement|feature)(\([a-z0-9_./-]+\))?: [^[:space:]]'
+          if [[ ! "$TITLE" =~ $pattern ]]; then
+            echo "::error::Start the title with chore:, fix:, bug:, improvement: or feature:. An area in lowercase is optional, such as \"fix(python): Keep the last word\""
             exit 1
           fi
