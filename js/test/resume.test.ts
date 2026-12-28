@@ -16,10 +16,11 @@ import {
   StateGraph,
 } from "@langchain/langgraph";
 import { ToolNode } from "@langchain/langgraph/prebuilt";
-import { createAgent } from "langchain";
+import { createAgent, humanInTheLoopMiddleware } from "langchain";
 import {
   carryOn,
   DEFAULT_NOTICES,
+  markOf,
   NotWaiting,
   openInterrupts,
   reply,
@@ -92,6 +93,113 @@ test("one by one", async () => {
   expect(await open(graph)).toEqual([]);
 });
 
+/** What the model reads for each call after a new message: the mark, or the real result. */
+async function afterANewMessage(graph: Runs): Promise<string[]> {
+  await graph.invoke(say("something else"), { ...CONFIG, control: new Stop() });
+  return (await messagesOf(graph)).filter((m) => m.type === "tool").map((m) => markOf(m) ?? m.text);
+}
+
+describe("a new message", () => {
+  const asksFirst = (model: Scripted, tools: StructuredToolInterface[], checkpointer: MemorySaver) => {
+    const middleware = [
+      humanInTheLoopMiddleware({ interruptOn: { pay: true } }),
+      stoppableMiddleware({ checkpointer }),
+    ];
+    return createAgent({ model, tools, middleware, checkpointer }) as unknown as Runs;
+  };
+  const schema = z.object({});
+
+  test("while a tool waits", async () => {
+    const { paid, graph } = bank(["a", "b", "c"]);
+    const ids = await ask(graph);
+    await go(graph, await resume(graph, { [ids["pay b?"]!]: "yes" }, CONFIG));
+    expect(await afterANewMessage(graph)).toEqual(["waiting", "paid b", "waiting"]);
+    expect(paid).toEqual(["b"]);
+  });
+
+  // In a shared task, nobody knows what the tools beside it did
+  test.each([
+    ["own send", "waiting"],
+    ["own toolnode", "unfinished"],
+  ] as const)("while a tool of a custom graph waits: %s", async (shape, mark) => {
+    const { graph } = bank(["a", "b"], { make: (model, tools, saver) => ownGraph(shape, model, tools, saver, 5000) });
+    await ask(graph);
+    expect(await afterANewMessage(graph)).toEqual([mark, mark]);
+  });
+
+  test("while middleware waits", async () => {
+    const pay = tool(() => expect.unreachable("nobody approved this"), { name: "pay", schema });
+    const look = tool(() => "seen", { name: "look", schema });
+    const model = new Scripted({ turns: [ai("", tc("pay"), tc("look"), tc("pay")), ai("fine")] });
+    const graph = asksFirst(model, [pay, look], new MemorySaver());
+    await graph.invoke(say(), CONFIG);
+    // LangChain doesn't ask about "look", so nothing says that this one waited
+    expect(await afterANewMessage(graph)).toEqual(["waiting", "unfinished", "waiting"]);
+  });
+
+  // It may have paid, so "it was waiting for approval" would make the model pay again
+  describe.each([true, false])("after a crash of an approved tool, with a Stop: %s", (stop) => {
+    test.each(["resume", "by id", "plain"])("%s", async (how) => {
+      const saver = new Mortal();
+      const { graph } = bank(["a"], { saver, crash: ["a"] });
+      const id = (await ask(graph))["pay a?"]!;
+      const command =
+        how === "resume"
+          ? await resume(graph, { [id]: "yes" }, CONFIG)
+          : new Command({ resume: how === "plain" ? "yes" : { [id]: "yes" } });
+      await expect(graph.invoke(command, { ...CONFIG, ...(stop && { control: new Stop() }) })).rejects.toThrow("crash");
+      saver.dead = false;
+      expect(await afterANewMessage(graph)).toEqual(["unfinished"]);
+    });
+  });
+
+  test("after a decision whose run never showed up: nobody knows how far it got", async () => {
+    const { graph } = bank(["a", "b"]);
+    const ids = await ask(graph);
+    await resume(graph, { [ids["pay a?"]!]: "yes" }, CONFIG);
+    expect(await afterANewMessage(graph)).toEqual(["unfinished", "unfinished"]);
+  });
+
+  test("after a crash of a tool that middleware approved", async () => {
+    const saver = new Mortal();
+    const work = () => {
+      saver.dead = true;
+      throw new Error("crash");
+    };
+    const pay = tool(work, { name: "pay", schema });
+    const graph = asksFirst(new Scripted({ turns: [ai("", tc("pay")), ai("fine")] }), [pay], saver);
+    await graph.invoke(say(), CONFIG);
+    const yes = new Command({ resume: { decisions: [{ type: "approve" }] } });
+    await expect(graph.invoke(yes, CONFIG)).rejects.toThrow("crash");
+    saver.dead = false;
+    expect(await afterANewMessage(graph)).toEqual(["unfinished"]);
+  });
+
+  test("at the second interrupt of a tool, which may have done something after the first yes", async () => {
+    const { graph } = bank(["two interrupts"]);
+    const id = Object.values(await ask(graph))[0]!;
+    await go(graph, await resume(graph, { [id]: "yes" }, CONFIG));
+    expect(await afterANewMessage(graph)).toEqual(["unfinished"]);
+  });
+
+  test("while a tool waits beside one that crashed: nothing says which of the two waits", async () => {
+    const saver = new Mortal();
+    const work = async ({ n }: { n: string }) => {
+      if (n === "a") interrupt("pay a?");
+      await sleep(50); // until the interrupt is saved
+      saver.dead = true;
+      throw new Error("crash");
+    };
+    const pay = tool(work, { name: "pay", schema: z.object({ n: z.string() }) });
+    const model = new Scripted({ turns: [ai("", tc("pay", { n: "a" }), tc("pay", { n: "b" })), ai("fine")] });
+    const middleware = [stoppableMiddleware({ checkpointer: saver })];
+    const graph = createAgent({ model, tools: [pay], middleware, checkpointer: saver }) as unknown as Runs;
+    await expect(graph.invoke(say(), CONFIG)).rejects.toThrow("crash");
+    saver.dead = false;
+    expect(await afterANewMessage(graph)).toEqual(["unfinished", "unfinished"]);
+  });
+});
+
 test("old and double decisions", async () => {
   const { paid, graph } = bank(["a", "b"]);
   const ids = await ask(graph);
@@ -108,7 +216,7 @@ test("old and double decisions", async () => {
   await graph.invoke(say("never mind"), { ...CONFIG, control: new Stop() });
   await expect(resume(graph, { [ids["pay b?"]!]: "yes" }, CONFIG)).rejects.toThrow(NotWaiting);
   expect(paid).toEqual(["a"]);
-  expect(await results(graph)).toEqual(["paid a", DEFAULT_NOTICES.unfinished]);
+  expect(await results(graph)).toEqual(["paid a", DEFAULT_NOTICES.waiting]);
 });
 
 test("refuses a shared task", async () => {

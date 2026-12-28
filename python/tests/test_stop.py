@@ -306,7 +306,7 @@ async def test_real_results_survive_several_crashes(tools):
     for _ in range(5):
         with pytest.raises(ConnectionError):
             await graph.ainvoke(say("again"), CONFIG)
-    assert repaired == [{"asks": StopNotices().unfinished, "fast": "fast is done"}] * 5
+    assert repaired == [{"asks": StopNotices().waiting, "fast": "fast is done"}] * 5
 
 
 async def test_nobody_asks_for_approval_after_a_stop(tools, log):

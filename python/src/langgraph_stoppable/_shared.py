@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
+from collections.abc import AsyncGenerator, Callable, Coroutine, Generator, Iterable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -22,6 +22,7 @@ from langchain_core.runnables.config import ensure_config
 from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointMetadata, CheckpointTuple, empty_checkpoint
 
 from ._log import Field, fields, log
+from ._messages import GIVEN_ELSEWHERE
 
 if TYPE_CHECKING:
     from ._stop import Stop
@@ -246,6 +247,28 @@ async def _save_start(kind: type[Runs]) -> None:
         return  # a tool beside this one has saved it, or the run around this one
     # Not that it works, because nobody renews this. So it keeps no other run out
     await runs.write(_id_after(last.id if last else None), 0, working=False, step=step)
+
+
+def save_resumed(ids: Iterable[str]) -> None:
+    """For a tool in a run that was resumed without `resume`, which would have saved that.
+
+    LangGraph only saves it when the tool ends. If the server dies before that, the interrupt would look open, and
+    the model would read that the tool never did anything.
+    """
+    now(_save_resumed(BlockingRuns, ids))
+
+
+async def asave_resumed(ids: Iterable[str]) -> None:
+    """`save_resumed` for async code."""
+    await _save_resumed(Runs, ids)
+
+
+async def _save_resumed(kind: type[Runs], ids: Iterable[str]) -> None:
+    if (place := _place(kind)) is None or place[1] is None:
+        return
+    runs, step = place
+    for id in ids:
+        await runs._put_writes(runs._config(step, ""), GIVEN_ELSEWHERE, id, f"{GIVEN_ELSEWHERE}{id}")
 
 
 class Shared:

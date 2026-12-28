@@ -439,6 +439,24 @@ def test_refuses_a_shared_task():
     assert resume(graph, {first: "yes"}, CONFIG, allow_shared_task=True).resume == {first: "yes"}
 
 
+def test_a_stop_while_it_saves_that_a_tool_was_approved():
+    paid, stop = [], Stop()
+
+    class Slow(InMemorySaver):
+        def put_writes(self, config, writes, *args, **kwargs):
+            super().put_writes(config, writes, *args, **kwargs)
+            if writes[0][0] == "__stoppable_resumed__":
+                stop.stop()
+
+    model, pay, saver = bank(paid, Slow(), "a")
+    graph = create_agent(model, [pay], middleware=[StoppableMiddleware(saver)], checkpointer=saver)
+    graph.invoke(say(), CONFIG, control=Stop())
+    [question] = open_interrupts(graph, CONFIG)
+    graph.invoke(Command(resume={question.id: "yes"}), CONFIG, control=stop)
+    assert stop.stopped and paid == []
+    assert results(messages_of(graph)) == {"pay": StopNotices().unfinished}
+
+
 def test_a_message_instead_of_resuming_keeps_the_real_results():
     model, pay, saver = bank([], InMemorySaver(), "a")
     model.turns[0] = ai("look", tc("pay", n="a"), tc("fast", n="2"))
@@ -446,7 +464,7 @@ def test_a_message_instead_of_resuming_keeps_the_real_results():
     graph = create_agent(model, [pay, *tools], middleware=[StoppableMiddleware(saver)], checkpointer=saver)
     graph.invoke(say(), CONFIG)
     graph.invoke(say("never mind"), CONFIG)
-    assert results(messages_of(graph)) == {"pay": StopNotices().unfinished, "fast": "fast is done"}
+    assert results(messages_of(graph)) == {"pay": StopNotices().waiting, "fast": "fast is done"}
 
 
 def test_stopped_can_wait():

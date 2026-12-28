@@ -6,6 +6,7 @@ from typing import Annotated, TypedDict
 
 import pytest
 from langchain.agents import create_agent
+from langchain.agents.middleware import HumanInTheLoopMiddleware
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
@@ -27,6 +28,7 @@ from langgraph_stoppable import (
     areply,
     aresume,
     atool_call,
+    mark_of,
 )
 from langgraph_stoppable._shared import UNSURE
 from langgraph_stoppable.middleware import StoppableMiddleware
@@ -105,7 +107,7 @@ async def test_old_and_double_decisions():
     with pytest.raises(NotWaiting):
         await aresume(graph, {ids["pay b?"]: "yes"}, CONFIG)
     results = [m.text for m in (await graph.aget_state(CONFIG)).values["messages"] if m.type == "tool"]
-    assert paid == ["a"] and results == ["paid a", StopNotices().unfinished]
+    assert paid == ["a"] and results == ["paid a", StopNotices().waiting]
 
 
 async def test_refuses_a_shared_task():
@@ -225,6 +227,136 @@ async def test_a_stop_while_a_resumed_interrupt_is_asked_again(lost):
     results = [m.text for m in (await graph.aget_state(CONFIG)).values["messages"] if m.type == "tool"]
     texts = StopNotices()
     assert paid == ["a"] and results == [texts.unfinished, texts.unfinished, *([] if lost else [texts.waiting])]
+
+
+async def after_a_new_message(graph):
+    await graph.ainvoke({"messages": [HumanMessage("something else")]}, CONFIG, control=Stop())
+    messages = (await graph.aget_state(CONFIG)).values["messages"]
+    return [mark_of(m) or m.text for m in messages if m.type == "tool"]
+
+
+def asks_first(model, tools, saver):
+    middleware = [HumanInTheLoopMiddleware(interrupt_on={"pay": True}), StoppableMiddleware(saver)]
+    return create_agent(model, tools, middleware=middleware, checkpointer=saver)
+
+
+async def test_a_new_message_while_a_tool_waits():
+    paid = []
+    graph = bank(paid, InMemorySaver(), "a", "b", "c")
+    ids = await ask(graph)
+    await go(graph, await aresume(graph, {ids["pay b?"]: "yes"}, CONFIG))
+    assert await after_a_new_message(graph) == ["waiting", "paid b", "waiting"] and paid == ["b"]
+
+
+@pytest.mark.parametrize(("shape", "mark"), [("own send", "waiting"), ("own toolnode", "unfinished")])
+async def test_a_new_message_while_a_tool_of_a_custom_graph_waits(shape, mark):
+    """In a shared task, nobody knows what the tools beside it did."""
+    graph = bank([], InMemorySaver(), "a", "b", make=lambda *its: own_graph(shape, *its, 5))
+    await ask(graph)
+    assert await after_a_new_message(graph) == [mark, mark]
+
+
+async def test_a_new_message_while_middleware_waits():
+    @tool
+    def look() -> str:
+        "l"
+        return "seen"
+
+    @tool
+    def pay() -> str:
+        "p"
+        raise AssertionError("nobody approved this")
+
+    model = Scripted(turns=[ai("", tc("pay"), tc("look"), tc("pay")), ai("fine")], seen=[])
+    graph = asks_first(model, [look, pay], InMemorySaver())
+    await graph.ainvoke({"messages": [HumanMessage("hi")]}, CONFIG)
+    # LangChain doesn't ask about "look", so nothing says that this one waited
+    assert await after_a_new_message(graph) == ["waiting", "unfinished", "waiting"]
+
+
+@pytest.mark.parametrize("how", ["aresume", "by id", "plain"])
+@pytest.mark.parametrize("stop", [True, False])
+async def test_a_new_message_after_a_crash_of_an_approved_tool(how, stop):
+    """It may have paid, so "it was waiting for approval" would make the model pay again."""
+    saver = Mortal()
+    graph = bank([], saver, "a", crash=["a"])
+    [id] = (await ask(graph)).values()
+    yes = {"by id": Command(resume={id: "yes"}), "plain": Command(resume="yes")}
+    with pytest.raises(Crash):
+        command = await aresume(graph, {id: "yes"}, CONFIG) if how == "aresume" else yes[how]
+        await graph.ainvoke(command, CONFIG, **({"control": Stop()} if stop else {}))
+    saver.dead = False
+    assert await after_a_new_message(graph) == ["unfinished"]
+
+
+async def test_a_stop_while_it_saves_that_a_tool_was_approved():
+    paid, stop = [], Stop()
+
+    class Slow(InMemorySaver):
+        async def aput_writes(self, config, writes, *args, **kwargs):
+            await super().aput_writes(config, writes, *args, **kwargs)
+            if writes[0][0] == "__stoppable_resumed__":
+                stop.stop()
+
+    graph = bank(paid, Slow(), "a")
+    [id] = (await ask(graph)).values()
+    await graph.ainvoke(Command(resume={id: "yes"}), CONFIG, control=stop)
+    assert stop.stopped and paid == []
+    assert await after_a_new_message(graph) == ["unfinished"]
+
+
+async def test_a_new_message_after_a_decision_whose_run_never_showed_up():
+    """The server that had the decision died, and nobody knows how far it got."""
+    graph = bank([], InMemorySaver(), "a", "b")
+    ids = await ask(graph)
+    await aresume(graph, {ids["pay a?"]: "yes"}, CONFIG)
+    assert await after_a_new_message(graph) == ["unfinished", "unfinished"]
+
+
+async def test_a_new_message_after_a_crash_of_a_tool_that_middleware_approved():
+    saver = Mortal()
+
+    @tool
+    async def pay() -> str:
+        "p"
+        saver.dead = True
+        raise Crash
+
+    graph = asks_first(Scripted(turns=[ai("", tc("pay")), ai("fine")], seen=[]), [pay], saver)
+    await graph.ainvoke({"messages": [HumanMessage("hi")]}, CONFIG)
+    with pytest.raises(Crash):
+        await graph.ainvoke(Command(resume={"decisions": [{"type": "approve"}]}), CONFIG)
+    saver.dead = False
+    assert await after_a_new_message(graph) == ["unfinished"]
+
+
+async def test_a_new_message_at_the_second_interrupt_of_a_tool():
+    """After the first yes, it may have done something."""
+    graph = bank([], InMemorySaver(), "two interrupts")
+    [id] = (await ask(graph)).values()
+    await go(graph, await aresume(graph, {id: "yes"}, CONFIG))
+    assert await after_a_new_message(graph) == ["unfinished"]
+
+
+async def test_a_new_message_while_a_tool_waits_beside_one_that_crashed():
+    """Nothing says which of the two waits."""
+    saver = Mortal()
+
+    @tool
+    async def pay(n: str) -> str:
+        "p"
+        if n == "a":
+            interrupt("pay a?")
+        await asyncio.sleep(0.05)  # until the interrupt is saved
+        saver.dead = True
+        raise Crash
+
+    model = Scripted(turns=[ai("", tc("pay", n="a"), tc("pay", n="b")), ai("fine")], seen=[])
+    graph = create_agent(model, [pay], middleware=[StoppableMiddleware(saver)], checkpointer=saver)
+    with pytest.raises(Crash):
+        await graph.ainvoke({"messages": [HumanMessage("hi")]}, CONFIG)
+    saver.dead = False
+    assert await after_a_new_message(graph) == ["unfinished", "unfinished"]
 
 
 async def test_a_decision_never_runs_the_tool_of_another_one():

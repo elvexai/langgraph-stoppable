@@ -433,7 +433,7 @@ describe("tools", () => {
     const { graph } = agentOn(checkpointer, call("asks", "fast"), [breaksOff]);
     await graph.invoke(say(), CONFIG);
     for (let i = 0; i < 5; i++) await expect(graph.invoke(say("again"), CONFIG)).rejects.toThrow("before the repair");
-    expect(repaired).toEqual(Array(5).fill({ asks: DEFAULT_NOTICES.unfinished, fast: "fast is done" }));
+    expect(repaired).toEqual(Array(5).fill({ asks: DEFAULT_NOTICES.waiting, fast: "fast is done" }));
   });
 
   function agentOn(
@@ -451,7 +451,7 @@ describe("tools", () => {
     const { model, graph } = agentOn(checkpointer, call("asks", "fast"), []);
     await graph.invoke(say(), { ...CONFIG, control: new Stop() });
     await graph.invoke(say("never mind"), { ...CONFIG, control: new Stop() });
-    expect(texts(model.seen[1]!)).toEqual(["hi", "look", DEFAULT_NOTICES.unfinished, "fast is done", "never mind"]);
+    expect(texts(model.seen[1]!)).toEqual(["hi", "look", DEFAULT_NOTICES.waiting, "fast is done", "never mind"]);
     expect(problem(model.seen[1]!)).toBeUndefined();
   });
 

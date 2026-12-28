@@ -230,8 +230,8 @@ const history = state.values.messages.map((message) => ({
 | Mark | The message says that |
 |---|---|
 | `"note"` | the user stopped here |
-| `"unfinished"` | a tool may or may not have taken effect, because of a stop, a crash or [a new message instead of a decision](human-in-the-loop.mdx#in-a-web-app) |
-| `"waiting"` | a tool had just asked the user something when the stop came |
+| `"unfinished"` | a tool may or may not have taken effect, because of a stop or a crash |
+| `"waiting"` | a tool had asked the user something, and then came a stop or [a new message instead of a decision](human-in-the-loop.mdx#in-a-web-app) |
 | `"not_run"` | a tool never started |
 | `"cut_off"` | the model was stopped while it wrote the tool call |
 | <Py>`None`</Py><Ts>`undefined`</Ts> | nothing about a stop. It's an ordinary message |

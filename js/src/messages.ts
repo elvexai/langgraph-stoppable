@@ -9,6 +9,13 @@ import { log } from "./log.js";
 const MARK = "stoppable";
 const NOTHING = "stoppable_nothing_";
 const LOOK_BACK = 50;
+/** A value that `resume` saved. LangGraph ignores saved writes of tasks that it doesn't know. */
+export const GIVEN = "__stoppable_resume__";
+export const RESUME = "__resume__";
+/** Where the checkpoint has what was sent. */
+export const SENDS = "__pregel_tasks";
+const INTERRUPT = "__interrupt__";
+const NULL_TASK_ID = "00000000-0000-0000-0000-000000000000"; // what a run was given for all of its tasks
 
 type StandIn = "unfinished" | "waiting" | "not_run" | "cut_off";
 /** Why this package added a message: the note about the stop, or what stands in for a missing result. */
@@ -123,8 +130,11 @@ export async function repair(messages: readonly BaseMessage[], options: RepairOp
   const { checkpointer, messagesKey = "messages", notices } = options;
   const turns = turnsOf(messages);
   if (!turns) return null;
-  const wanted = new Set(turns.flatMap((turn) => missingIn(turn).map((c) => c.id)));
-  const real = checkpointer && wanted.size ? await savedResults(wanted, checkpointer, messagesKey) : new Map();
+  const wanted = new Map(turns.flatMap((turn) => missingIn(turn).map((c) => [c.id, c.name])));
+  const { found: real, waiting } =
+    checkpointer && wanted.size
+      ? await savedResults(wanted, checkpointer, messagesKey)
+      : { found: new Map<string, ToolMessage>(), waiting: new Set<string>() };
 
   const missing = turns.flatMap(missingIn).length;
   log("info", "Conversation repaired", {
@@ -155,7 +165,10 @@ export async function repair(messages: readonly BaseMessage[], options: RepairOp
       const found = real.get(call.id);
       if (result) out.push(result);
       else if (found) add(found, call);
-      else add(standIn(call, call.valid ? "unfinished" : "cut_off", notices), call, `stoppable_${call.id}`);
+      else {
+        const mark = !call.valid ? "cut_off" : waiting.has(call.id) ? "waiting" : "unfinished";
+        add(standIn(call, mark, notices), call, `stoppable_${call.id}`);
+      }
       if (!result) real.delete(call.id);
     }
   }
@@ -196,10 +209,18 @@ function turnsOf(messages: readonly BaseMessage[]): Turn[] | undefined {
 
 const INTERNAL = /^(__|branch:)/; // what LangGraph writes for itself
 
-async function savedResults(ids: ReadonlySet<string>, checkpointer: BaseCheckpointSaver, messagesKey: string) {
+type Writes = NonNullable<NonNullable<Awaited<ReturnType<BaseCheckpointSaver["getTuple"]>>>["pendingWrites"]>;
+
+/** Finds results that LangGraph saved and then dropped, and the calls that only waited for the user. */
+async function savedResults(
+  ids: ReadonlyMap<string, string>,
+  checkpointer: BaseCheckpointSaver,
+  messagesKey: string,
+): Promise<{ found: Map<string, ToolMessage>; waiting: ReadonlySet<string> }> {
   const found = new Map<string, ToolMessage>();
+  let waiting: ReadonlySet<string> | undefined;
   const { thread_id, checkpoint_ns = "" } = getConfig()?.configurable ?? {};
-  if (thread_id === undefined) return found;
+  if (thread_id === undefined) return { found, waiting: new Set() };
   // The results are with the graph that this node belongs to, or with the outermost one. And with the checkpoint where
   // the tools ran. Every message that was sent since then has made newer ones, so go back until the calls aren't there
   // yet. The limit is for channels that can't be read here.
@@ -218,10 +239,65 @@ async function savedResults(ids: ReadonlySet<string>, checkpointer: BaseCheckpoi
           if (!found.has(message.tool_call_id)) found.set(message.tool_call_id, message);
         }
       }
-      if (found.size === ids.size) return found;
+      // `resume` saves its values with the outermost graph, so inside another one nobody knows
+      if (place === "") waiting ??= whoWaits(ids, found, saved.checkpoint.channel_values[SENDS], writes);
+      if (found.size === ids.size) return { found, waiting: new Set() };
     }
   }
-  return found;
+  return { found, waiting: waiting ?? new Set() };
+}
+
+/**
+ * The calls that waited for the user when the conversation went on. `undefined` if this isn't where that was.
+ *
+ * A tool that was resumed may have done its work. So this only names a call if nothing speaks against it.
+ */
+function whoWaits(
+  wanted: ReadonlyMap<string, string>,
+  found: ReadonlyMap<string, ToolMessage>,
+  sends: unknown,
+  writes: Writes,
+): ReadonlySet<string> | undefined {
+  const sent = Array.isArray(sends) ? sends.map((send) => sentCall(send?.args)) : [];
+  const started = sent.flatMap((id) => (id !== undefined && wanted.has(id) ? [id] : []));
+  const asked = writes.flatMap(([task, channel, value]) =>
+    channel === INTERRUPT ? [{ task, its: [value].flat() as { id?: string; value?: unknown }[] }] : [],
+  );
+  if (!started.length && !asked.length) return undefined;
+  if (writes.some(([task, channel]) => channel === RESUME && task === NULL_TASK_ID)) return new Set();
+  const given = new Set(
+    writes.flatMap(([task, channel, value]) => {
+      if (channel === GIVEN) return [(value as { id: string }).id];
+      // LangGraph.js saves `new Command({ resume: { [id]: value } })` as a task with the id of the interrupt
+      return channel === RESUME ? [task.replaceAll("-", "")] : [];
+    }),
+  );
+  const wentOn = new Set(writes.flatMap(([task, channel]) => (channel === INTERRUPT ? [] : [task])));
+  const still = asked.filter(({ task, its }) => !wentOn.has(task) && !its.some(({ id }) => id && given.has(id)));
+  if (started.length) {
+    // Nothing says which task has which call. So everything that is left has to wait
+    const left = started.filter((id) => !found.has(id));
+    return new Set(sent.every((id) => id !== undefined) && still.length === left.length ? left : []);
+  }
+  // LangChain's middleware asks before any tool starts, and says which ones it asks about
+  const names = new Set(
+    still.flatMap(({ its }) =>
+      its.flatMap(({ value }) => {
+        const actions = (value as { actionRequests?: { name: string }[] } | undefined)?.actionRequests;
+        return Array.isArray(actions) ? actions.map((action) => action.name) : [];
+      }),
+    ),
+  );
+  return new Set([...wanted].flatMap(([id, name]) => (names.has(name) ? [id] : [])));
+}
+
+/** The id of the tool call that a `ToolNode` got with a `Send`. `undefined` if there isn't exactly one. */
+function sentCall(args: unknown): string | undefined {
+  if (typeof args !== "object" || args === null) return undefined;
+  if ("lg_tool_call" in args) return (args.lg_tool_call as { id?: string }).id; // from `createAgent`
+  const messages: unknown = "messages" in args ? args.messages : args;
+  const calls = Array.isArray(messages) ? callsOf(messages.findLast((m) => AIMessage.isInstance(m))) : [];
+  return calls.length === 1 ? calls[0]?.id : undefined;
 }
 
 function withId(message: ToolMessage, id: string): ToolMessage {
