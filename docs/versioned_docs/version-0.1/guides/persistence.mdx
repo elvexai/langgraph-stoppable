@@ -50,6 +50,8 @@ With [`"exit"`](https://docs.langchain.com/oss/python/langgraph/persistence#dura
 
 If the server dies during the run, everything since the user's last message is lost, that message included. So don't use `"exit"` if you want to [continue after a crash](production.mdx#after-a-crash).
 
+If your tools ask for approval, use <Py>[`aresume`](../reference/python.md#aresume)</Py><Ts>[`resume`](../reference/typescript/index.md#resume)</Ts>, which saves each decision before the run. With a plain `Command`, LangGraph forgets the decision if the server dies. If the user then writes something else, the model reads that the tool was waiting for approval, although it may have done its work.
+
 ## Your own checkpointer
 
 If you use one of LangGraph's checkpointers as it is, skip this.
