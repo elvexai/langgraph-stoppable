@@ -147,7 +147,7 @@ If a change is only for one language, release only that package, with `-f packag
    gh workflow run release.yml -f publish=true
    ```
 
-5. Tag the commit for each package, such as `python-v0.1.0a1` and `js-v0.1.0-alpha.1`. A tag is only for people, and starts nothing. It can't be moved or deleted later.
+5. Check on PyPI and npm that the new versions are there. If only one is, run the failed job of the same run again. Then tag the commit for each package that is out, such as `python-v0.1.0a1` and `js-v0.1.0-alpha.1`. A tag is only for people, and starts nothing. It can't be moved or deleted later.
 6. Publish the docs: `gh workflow run docs.yml`.
 
 Without `publish`, it only runs the integration tests. With it, **somebody has to approve** on the page of the run before anything is published. The top of `release.yml` says what has to be set up once.
