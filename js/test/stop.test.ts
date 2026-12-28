@@ -43,29 +43,41 @@ const texts = (messages: BaseMessage[]) => messages.map((m) => m.text);
 const types = (messages: BaseMessage[]) => messages.map((m) => m.type);
 
 describe("the reply", () => {
-  test.each([true, false])("keeps the text and goes on (tellsFirst: %s)", async (tellsFirst) => {
-    const checkpointer = new MemorySaver();
-    const model = new Scripted({ turns: [ai(SLOW), ai("fine")], delay: 2, tellsFirst });
-    const graph = createAgent({ model, tools: [], middleware: [stoppableMiddleware({ checkpointer })], checkpointer });
-    let shown = "";
-    const control = new Stop();
-    for await (const [token] of await graph.stream(say(), {
-      ...CONFIG,
-      control,
-      streamMode: "messages",
-    } as { streamMode: "messages" })) {
-      if (token.type === "ai") shown += token.text;
-      if (token.text.includes("three")) control.stop();
-    }
-    const [human, cut, note] = (await messagesOf(graph as unknown as Runs)) as [BaseMessage, BaseMessage, BaseMessage];
-    expect(cut.text).toBe(shown);
-    expect(cut.text).toMatch(/^one two three/);
-    expect(cut.text).not.toContain("eight");
-    expect([markOf(human), markOf(cut), markOf(note)]).toEqual([undefined, undefined, "note"]);
-    expect((await (graph as unknown as Runs).getState(CONFIG)).tasks).toEqual([]);
-    await graph.invoke(say("and now?"), CONFIG);
-    expect(texts(model.seen[1]!)).toEqual(["hi", cut.text, NOTE, "and now?"]);
-  });
+  test.each([{ tellsFirst: true }, { tellsFirst: false }, { tellsText: true }])(
+    "keeps the text and goes on (%o)",
+    async (how) => {
+      const checkpointer = new MemorySaver();
+      const model = new Scripted({ turns: [ai(SLOW), ai("fine")], delay: 2, ...how });
+      const graph = createAgent({
+        model,
+        tools: [],
+        middleware: [stoppableMiddleware({ checkpointer })],
+        checkpointer,
+      });
+      let shown = "";
+      const control = new Stop();
+      for await (const [token] of await graph.stream(say(), {
+        ...CONFIG,
+        control,
+        streamMode: "messages",
+      } as { streamMode: "messages" })) {
+        if (token.type === "ai") shown += token.text;
+        if (token.text.includes("three")) control.stop();
+      }
+      const [human, cut, note] = (await messagesOf(graph as unknown as Runs)) as [
+        BaseMessage,
+        BaseMessage,
+        BaseMessage,
+      ];
+      expect(cut.text).toBe(shown);
+      expect(cut.text).toMatch(/^one two three/);
+      expect(cut.text).not.toContain("eight");
+      expect([markOf(human), markOf(cut), markOf(note)]).toEqual([undefined, undefined, "note"]);
+      expect((await (graph as unknown as Runs).getState(CONFIG)).tasks).toEqual([]);
+      await graph.invoke(say("and now?"), CONFIG);
+      expect(texts(model.seen[1]!)).toEqual(["hi", cut.text, NOTE, "and now?"]);
+    },
+  );
 
   test("keeps the last words that come after the stop, if people still see them", async () => {
     const checkpointer = new MemorySaver();

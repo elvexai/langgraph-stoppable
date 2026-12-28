@@ -26,6 +26,8 @@ interface ScriptedFields {
   failAfter?: number;
   /** Providers differ in whether they tell the callbacks about a chunk before they yield it, or after. */
   tellsFirst?: boolean;
+  /** Tells the callbacks only the text, as Google's Interactions API does. LangGraph shows that, too. */
+  tellsText?: boolean;
   /** Doesn't notice a stop while it waits, so it sends one more chunk. */
   deaf?: boolean;
 }
@@ -64,7 +66,7 @@ export class Scripted extends BaseChatModel {
     options: this["ParsedCallOptions"],
     manager?: CallbackManagerForLLMRun,
   ): AsyncGenerator<ChatGenerationChunk> {
-    const { turns = [], follow, delay = 0, at, tellsFirst, deaf } = this.fields;
+    const { turns = [], follow, delay = 0, at, tellsFirst, tellsText, deaf } = this.fields;
     this.seen.push([...messages]);
     const turn = follow ? follow(messages) : (turns[Math.min(this.seen.length, turns.length) - 1] as Turn);
     for (const [i, message] of chunksOf(turn).entries()) {
@@ -77,7 +79,9 @@ export class Scripted extends BaseChatModel {
       }
       const chunk = new ChatGenerationChunk({ message, text: message.text });
       const tell = () =>
-        manager?.handleLLMNewToken(message.text, undefined, undefined, undefined, undefined, { chunk });
+        tellsText
+          ? manager?.handleLLMNewToken(message.text)
+          : manager?.handleLLMNewToken(message.text, undefined, undefined, undefined, undefined, { chunk });
       if (tellsFirst) await tell();
       yield chunk;
       if (!tellsFirst) await tell();
