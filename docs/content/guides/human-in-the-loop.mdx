@@ -35,7 +35,7 @@ There, the two steps are two requests:
 
 - **Hold the lock around <Api name="resume" /> and the run.** Two decisions at once would be two runs at once, [which LangGraph can't handle](production.mdx#one-run-at-a-time).
 - **You can resume only some of the interrupts.** The others are open again when that run ends, with the same ids.
-- **If the user writes something instead,** send it as the next message. That closes the open interrupts, and the model reads that the tools may or may not have taken effect.
+- **If the user writes something instead,** send it as the next message. That closes the open interrupts, and the model reads that the tools were waiting for approval and didn't finish. If it isn't sure that a tool only waited, it reads ["may or may not have taken effect"](../limitations.mdx#what-to-know-before-you-ship).
 
 Here is that last case with and without this package, with a fake model and scripted replies:
 

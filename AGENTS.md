@@ -9,7 +9,7 @@ Two packages that stop a LangGraph run at any moment, so that the next message w
 | `docs/content/` | The docs site, for users of both |
 | `docs/versioned_docs/` | The docs of released versions. Don't change them with the code. `docs/README.md` says how they are made |
 | `docs/examples/` | The code on the docs pages. The tests of both packages run it, so change it here and not in a page |
-| `demo/` | The same agent with and without the package. The pictures in the readme and the docs are taken from it |
+| `demo/` | The same agent, stopped with and without the package. The pictures in the readme and the docs are taken from it |
 | `docs/design.md` | Why it's built this way. Read it before you change how stops, repairs or approvals work |
 
 ## Commands
@@ -47,7 +47,8 @@ After a change to how stops, repairs or approvals work, also run the random conv
 ## Code and docs
 
 - A fix comes with a test that fails without it.
-- The title of a pull request starts with `chore:`, `fix:`, `bug:`, `improvement:` or `feature:`. Never force-push `main`.
+- The title of a pull request starts with a type, preferably with the area, such as `fix(python): Keep the last word`. Never force-push `main`.
+- Title types: `feature` = users of the packages can do something new, `improvement` = something the packages already do gets better, `fix` (or `bug`) = the packages did something wrong, `chore` = users notice nothing, such as tests, CI, tooling, docs and releases, also when it repairs something.
 - Types are exact. No `Any` in public signatures where a real type exists, and no `any` in TypeScript.
 - Users need the docs and `CHANGELOG.md` to match what they see, so change them together with the code.
 - Write docs in short, plain sentences for somebody who reads about this for the first time. Say which functions in an example are the reader's own.

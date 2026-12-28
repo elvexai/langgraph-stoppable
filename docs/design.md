@@ -108,6 +108,17 @@ Only the visible text is saved, as a plain string with its streamed id. That was
 | It waited for approval | It waited for approval, and the conversation went on without it |
 | Its arguments were cut off | It wasn't run |
 
+"It waited for approval" needs proof, too, because a model that believes it may pay a second time. After a new message, the saved step shows it: the interrupt is there, and nothing else of that task, and no resume value. The id of an interrupt is made from its node and task, so it also shows who asked:
+
+- **The task of a tool.** Each call needs a task of its own. Nothing says which task has which call, so every call that has no result has to wait.
+- **LangChain's middleware,** which asks before any tool starts. Its interrupt has the names of the tools.
+
+A subagent in the tool may have done something before it asked, and a node beside the tools says nothing about them. In these and all other cases, the model reads that the tool may or may not have taken effect.
+
+A decision has to leave a trace, or a tool that worked and crashed would look as if it had waited. `aresume` saves each one first. LangGraph saves a plain `Command`, too, except for `Command(resume={id: value})` in Python. So there, `atool_call` saves the id of the tool's own interrupt before it runs a tool that was resumed like that. It also saves that it was there when the tool asked. Without that, nobody would have saved the decision, so the tool doesn't count as waiting.
+
+With `durability="exit"`, LangGraph forgets a plain `Command` if the run dies, and shows the interrupt as open again. Only `aresume` leaves a trace then.
+
 "Not run" needs proof. A run only knows about its own calls, so it never says that about a call from an earlier run.
 
 A repaired result has a fixed id, so repairing twice adds nothing. Some models use the same call ids in every turn, so results are matched by turn.

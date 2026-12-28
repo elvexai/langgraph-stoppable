@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.runnables.config import ensure_config
-from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
+from langgraph.checkpoint.base import BaseCheckpointSaver, Checkpoint, CheckpointTuple, PendingWrite
 from langgraph.runtime import get_runtime
+from langgraph.types import Interrupt
 
 from ._log import fields, log
 
@@ -39,6 +40,14 @@ class StopNotices:
 
 DEFAULT_NOTICES = StopNotices()
 _LOOK_BACK = 50
+# LangGraph ignores saved writes of tasks that it doesn't know
+GIVEN = "__stoppable_resume__"  # a value that `resume` saved
+GIVEN_ELSEWHERE = "__stoppable_resumed__"  # the id of an interrupt that was resumed without `resume`
+ASKED = "__stoppable_asked__"  # the id of an interrupt of a tool that `tool_call` runs, which saves the one above
+SENDS = "__pregel_tasks"  # where the checkpoint has what was sent
+INTERRUPT = "__interrupt__"
+RESUME = "__resume__"
+NULL_TASK_ID = "00000000-0000-0000-0000-000000000000"  # what a run was given for all of its tasks
 _NOTHING = "stoppable_nothing_"
 
 
@@ -130,14 +139,14 @@ def repair(
     turns = _turns(messages)
     if turns is None:
         return None
-    saved = _Saved({c.id for t in turns for c in t.missing}, messages_key)
+    saved = _Saved((c for t in turns for c in t.missing), messages_key)
     if saver and saved.wanted:
         for place in _places():
             try:
                 _search(saver, place, saved)
             except RuntimeError:  # a stop in another thread added to what `InMemorySaver` loops over
                 _search(saver, place, saved)
-    return _fill(turns, saved.found, notices)
+    return _fill(turns, saved, notices)
 
 
 async def arepair(
@@ -159,14 +168,14 @@ async def arepair(
     turns = _turns(messages)
     if turns is None:
         return None
-    saved = _Saved({c.id for t in turns for c in t.missing}, messages_key)
+    saved = _Saved((c for t in turns for c in t.missing), messages_key)
     if saver and saved.wanted:
         for place in _places():
             try:
                 await _asearch(saver, place, saved)
             except RuntimeError:  # as in `repair`
                 await _asearch(saver, place, saved)
-    return _fill(turns, saved.found, notices)
+    return _fill(turns, saved, notices)
 
 
 def _search(saver: BaseCheckpointSaver, place: RunnableConfig, saved: _Saved) -> None:
@@ -214,7 +223,8 @@ def _turns(messages: Sequence[BaseMessage]) -> list[_Turn] | None:
     return None if good and not any(t.missing for t in turns) else turns
 
 
-def _fill(turns: list[_Turn], real: dict[str, ToolMessage], notices: StopNotices) -> list[BaseMessage]:
+def _fill(turns: list[_Turn], saved: _Saved, notices: StopNotices) -> list[BaseMessage]:
+    real = saved.found
     missing, kept = sum(len(t.missing) for t in turns), len(real)
     log.info("Conversation repaired", extra=fields(thread_id=_thread_id(), kept_results=kept, stand_ins=missing - kept))
     out: list[BaseMessage] = []
@@ -242,7 +252,8 @@ def _fill(turns: list[_Turn], real: dict[str, ToolMessage], notices: StopNotices
             elif found := real.pop(call.id, None):
                 add(found, call)
             else:
-                new = stand_in(call, "unfinished" if call.valid else "cut_off", notices)
+                mark = "cut_off" if not call.valid else "waiting" if call.id in saved.waiting else "unfinished"
+                new = stand_in(call, mark, notices)
                 add(new.model_copy(update={"id": None}), call)
     return out
 
@@ -265,15 +276,18 @@ def _places() -> list[RunnableConfig]:
 
 
 class _Saved:
-    """Finds results that LangGraph saved and then dropped.
+    """Finds results that LangGraph saved and then dropped, and the calls that only waited for the user.
 
     They are with the checkpoint where the tools ran. Every message that was sent since then has made newer ones, so
     go back until the calls aren't there yet. The limit is for channels that can't be read here.
     """
 
-    def __init__(self, ids: set[str], messages_key: str) -> None:
+    def __init__(self, calls: Iterable[Call], messages_key: str) -> None:
         self.found: dict[str, ToolMessage] = {}
-        self.wanted = ids
+        self.waiting: frozenset[str] = frozenset()
+        self._looked = False  # who waited is clear
+        self._names = {c.id: c.name for c in calls}
+        self.wanted = self._names.keys()
         self._key = messages_key
 
     def look(self, saved: CheckpointTuple) -> bool:
@@ -290,7 +304,65 @@ class _Saved:
             for message in value if isinstance(value, list) else [value]:
                 if isinstance(message, ToolMessage) and message.tool_call_id in self.wanted:
                     self.found.setdefault(message.tool_call_id, message)
+        # `resume` saves its values with the outermost graph, so inside another one nobody knows
+        if not self._looked and not saved.config["configurable"].get("checkpoint_ns"):
+            waiting = self._who_waits(saved.checkpoint, writes)
+            self._looked, self.waiting = waiting is not None, waiting or frozenset()
         return len(self.found) == len(self.wanted)
+
+    def _who_waits(self, checkpoint: Checkpoint, writes: Sequence[PendingWrite]) -> frozenset[str] | None:
+        """The calls that waited for the user when the conversation went on. `None` if this isn't where that was.
+
+        A tool that was resumed may have done its work. So this only names a call if nothing speaks against it.
+        """
+        sends = checkpoint["channel_values"].get(SENDS) or []
+        sent = [_sent_calls(send) for send in sends]
+        started = {c["id"] for calls in sent for c in calls} & self.wanted
+        asked = {task: value for task, channel, value in writes if channel == INTERRUPT}
+        if not started and not asked:
+            return None
+        if any(channel == RESUME and task == NULL_TASK_ID for task, channel, _ in writes):
+            return frozenset()
+        given = {value["id"] for _, channel, value in writes if channel == GIVEN}
+        given |= {value for _, channel, value in writes if channel == GIVEN_ELSEWHERE}
+        went_on = {task for task, channel, _ in writes if channel != INTERRUPT}
+        # Only an interrupt of the tool's own task counts, or one of the middleware that runs before the tools. Not one
+        # of a node beside them. Nor of a subagent, which may have done something before it asked
+        after = {c.removeprefix(_NEXT) for c in checkpoint["channel_versions"] if c.startswith(_NEXT)}
+        nodes = {s.node for s in sends} - after if started else {n for n in after if n.endswith(_MIDDLEWARE)}
+        own = {interrupt_id(f"{node}:{task}") for node in nodes for task in asked}
+        if started:  # without `tool_call`, nobody would have saved that a tool was resumed
+            own &= {value for _, channel, value in writes if channel == ASKED}
+        still = [its for task, its in asked.items() if task not in went_on and {i.id for i in its} <= own - given]
+        if started:
+            # Nothing says which task has which call. So each has to have one, and everything that is left has to wait
+            left = started - self.found.keys()
+            alone = len(started) == len(sent) and all(len(calls) == 1 for calls in sent)
+            return frozenset(left) if alone and len(still) == len(left) else frozenset()
+        names = {name for its in still for i in its for name in _asked_about(i.value)}
+        return frozenset(c for c, name in self._names.items() if name in names)
+
+
+def interrupt_id(namespace: str) -> str:
+    """The id of the first interrupt of a task: `node:task id`, after those of the graphs that it's in."""
+    return Interrupt.from_ns(None, namespace).id
+
+
+def _asked_about(value: object) -> list[str]:
+    """The names of the tools that LangChain's middleware asked about. That of another package can ask in any way."""
+    actions = value.get("action_requests") if isinstance(value, dict) else None
+    names = [a.get("name") for a in actions if isinstance(a, dict)] if isinstance(actions, list) else []
+    return [name for name in names if isinstance(name, str)]
+
+
+def _sent_calls(send: Any) -> list[dict[str, Any]]:
+    """The tool calls in a `Send`. None if it has a whole state, which doesn't say what the node does with it."""
+    arg = send.arg
+    if isinstance(arg, dict):
+        arg = [arg.get("tool_call", arg)]
+    return [c for c in arg if isinstance(c, dict) and c.get("id")] if isinstance(arg, list) else []
 
 
 _INTERNAL = ("__", "branch:")  # what LangGraph writes for itself
+_NEXT = "branch:to:"  # the start of the channel that starts a node
+_MIDDLEWARE = ".after_model"  # the end of the name of the nodes where LangChain's middleware asks

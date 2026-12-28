@@ -11,7 +11,7 @@ import type { RunnableConfig } from "@langchain/core/runnables";
 import { type BaseCheckpointSaver, Command, type StateSnapshot } from "@langchain/langgraph";
 import { resumeWith } from "./calls.js";
 import { log } from "./log.js";
-import { callsOf } from "./messages.js";
+import { callsOf, GIVEN, RESUME, SENDS } from "./messages.js";
 import { ANY_CALL, here, type Run, Runs, times, UNSURE, WAS_STOPPED } from "./shared.js";
 
 /** What you can resume an interrupt with: anything that JSON can hold. */
@@ -58,11 +58,8 @@ export class SharedTask extends Error {
   }
 }
 
-const GIVEN = "__stoppable_resume__"; // LangGraph ignores saved writes of tasks that it doesn't know
-const RESUME = "__resume__";
 const UNFINISHED: ReadonlySet<string> = new Set([RESUME, "__interrupt__", "__error__"]); // what a task can write before its result
 const PUSH = "__pregel_push"; // the start of the path of a task that somebody started with `Send`
-const SENDS = "__pregel_tasks"; // where the checkpoint has what was sent
 
 /** `before` is how many resume values LangGraph had saved for the task when this one was given. */
 type Given = Record<string, { value: JsonValue; before: number }>;

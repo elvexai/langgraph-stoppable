@@ -1,12 +1,13 @@
 /**
  * The real providers. They must accept the conversation after a stop at the moments that matter.
  *
- *     npm run test:integration     # costs money: at most about $0.60 a run
+ *     npm run test:integration     # costs money: at most about $2.50 a run
  *
  * The keys are in .env.sample. A provider without a key is skipped, but fails in CI. With `npm test`, only a fake model
  * runs, which tests the scenarios themselves.
  */
 
+import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ChatAnthropic } from "@langchain/anthropic";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
@@ -22,6 +23,7 @@ import { describe, expect, test } from "vitest";
 import { z } from "zod";
 import { ai, problem, Scripted, type Turn, tc } from "./fakes.js";
 import { type Runs, until } from "./helpers.js";
+import { Usage } from "./usage.js";
 
 const { env } = process;
 const INTEGRATION = env.MODE === "integration"; // from `vitest --mode`
@@ -29,35 +31,58 @@ const CONFIG = { configurable: { thread_id: "1" }, recursionLimit: 12 };
 const LIMIT = 3000; // tokens per reply, so that a run can't get expensive
 const TIMEOUT = 120_000;
 
+// scripts/models.py keeps this up to date
+const MODELS: Record<string, { model: string }> = JSON.parse(
+  readFileSync(new URL("../../scripts/models.json", import.meta.url), "utf8"),
+);
+/** The model for one of the providers below. */
+function named(provider: string): string {
+  const lab = provider.split("-")[0] as string;
+  return env[`STOPPABLE_${lab.toUpperCase()}_MODEL`] || ((MODELS[provider] ?? MODELS[lab])?.model as string);
+}
+
 const openai = (options: ChatOpenAIFields) =>
   new ChatOpenAI({
-    model: env.STOPPABLE_OPENAI_MODEL ?? "gpt-6-luna",
+    model: named("openai"),
     maxTokens: LIMIT,
     apiKey: env.OPENAI_API_KEY ?? "none",
     ...options,
   });
 const THINKS: ChatOpenAIFields = { useResponsesApi: true, reasoning: { effort: "low", summary: "auto" } };
 
-const PROVIDERS: Record<string, [key: string, make: () => BaseChatModel]> = {
+// Gets the callbacks right away: ChatOpenAI forgets later ones when it gets tools
+type Make = (callbacks: Usage[]) => BaseChatModel;
+const PROVIDERS: Record<string, [key: string, make: Make]> = {
   anthropic: [
     "ANTHROPIC_API_KEY",
-    () =>
+    (callbacks) =>
       new ChatAnthropic({
-        model: env.STOPPABLE_ANTHROPIC_MODEL ?? "claude-haiku-5-5",
+        callbacks,
+        model: named("anthropic"),
         maxTokens: LIMIT,
         thinking: { type: "adaptive" },
         apiKey: env.ANTHROPIC_API_KEY ?? "none",
       }),
   ],
-  "openai-responses": ["OPENAI_API_KEY", () => openai(THINKS)],
+  "openai-responses": ["OPENAI_API_KEY", (callbacks) => openai({ ...THINKS, callbacks })],
   // doesn't store the replies, and asks for the encrypted thoughts instead
-  "openai-not-stored": ["OPENAI_API_KEY", () => openai({ ...THINKS, zdrEnabled: true })],
-  "openai-completions": ["OPENAI_API_KEY", () => openai({ useResponsesApi: false, reasoning: { effort: "none" } })],
+  "openai-not-stored": ["OPENAI_API_KEY", (callbacks) => openai({ ...THINKS, zdrEnabled: true, callbacks })],
+  "openai-completions": [
+    "OPENAI_API_KEY",
+    (callbacks) =>
+      openai({
+        model: named("openai-completions"),
+        useResponsesApi: false,
+        reasoning: { effort: "none" },
+        callbacks,
+      }),
+  ],
   gemini: [
     "GEMINI_API_KEY",
-    () =>
+    (callbacks) =>
       new ChatGoogle({
-        model: env.STOPPABLE_GEMINI_MODEL ?? "gemini-4-hydrogen",
+        callbacks,
+        model: named("gemini"),
         maxOutputTokens: LIMIT,
         thinkingLevel: "LOW", // the adapter ignores `thinkingConfig`
         apiKey: env.GEMINI_API_KEY ?? "none",
@@ -122,8 +147,8 @@ const MOMENTS: Record<string, Moment> = {
   },
 };
 
-function build(make: (() => BaseChatModel) | undefined, ...turns: Turn[]): Runs {
-  const model = make ? make() : new Scripted({ turns: [...turns, ai("yes")], delay: 1 });
+function build(name: string, make: Make | undefined, ...turns: Turn[]): Runs {
+  const model = make ? make([new Usage(name, named(name))]) : new Scripted({ turns: [...turns, ai("yes")], delay: 1 });
   const checkpointer = new MemorySaver();
   const middleware = [stoppableMiddleware({ checkpointer })];
   return createAgent({ model, tools: [look, remove, pay], middleware, checkpointer }) as unknown as Runs;
@@ -153,13 +178,15 @@ async function goesOn(graph: Runs, name: string): Promise<BaseMessage[]> {
   return before;
 }
 
-test.each(Object.entries(PROVIDERS))("%s: the client can be made", (_, [, make]) => {
-  expect(make().bindTools?.([look, remove, pay])).toBeDefined();
+test.each(Object.entries(PROVIDERS))("%s: the client can be made, and its tokens are counted", (name, [, make]) => {
+  const usage = new Usage(name, named(name));
+  const bound = make([usage]).bindTools?.([look, remove, pay]) as { bound?: BaseChatModel } & BaseChatModel;
+  expect((bound.bound ?? bound).callbacks).toContain(usage);
 });
 
-const all: [string, (() => BaseChatModel) | undefined, boolean][] = [
+const all: [string, Make | undefined, boolean][] = [
   ["fake", undefined, false],
-  ...Object.entries(PROVIDERS).map(([name, [key, make]]): [string, () => BaseChatModel, boolean] => [
+  ...Object.entries(PROVIDERS).map(([name, [key, make]]): [string, Make, boolean] => [
     name,
     make,
     !INTEGRATION || !(env[key] || env.CI),
@@ -169,7 +196,7 @@ const all: [string, (() => BaseChatModel) | undefined, boolean][] = [
 for (const [name, make, off] of all) {
   describe.skipIf(off).concurrent(name, { timeout: TIMEOUT }, () => {
     test.each(Object.entries(MOMENTS))("stop %s", async (_, { prompt, when, fake }) => {
-      const graph = build(make, ...fake);
+      const graph = build(name, make, ...fake);
       const seen = await run(graph, prompt, when);
       const before = await goesOn(graph, name);
       expect(markOf(before.at(-1)!), "the model was done before the stop").toBe("note");
@@ -180,7 +207,7 @@ for (const [name, make, off] of all) {
     });
 
     test("stop beside a finished tool", async ({ skip }) => {
-      const graph = build(make, ai("", tc("look", { place: "kitchen" }), tc("delete", { place: "garage" })));
+      const graph = build(name, make, ai("", tc("look", { place: "kitchen" }), tc("delete", { place: "garage" })));
       const prompt = "In one go, call the look tool on the kitchen and the delete tool on the garage, in parallel.";
       const control = new Stop();
       let started = false;
@@ -201,7 +228,7 @@ for (const [name, make, off] of all) {
     });
 
     test("approvals", async ({ skip }) => {
-      const graph = build(make, ai("", tc("pay", { amount: 11 }), tc("pay", { amount: 22 })), ai("done"));
+      const graph = build(name, make, ai("", tc("pay", { amount: 11 }), tc("pay", { amount: 22 })), ai("done"));
       await run(graph, "In one go, call the pay tool twice, in parallel: for 11 and for 22.");
       const open = new Map((await openInterrupts<number>(graph, CONFIG)).map((q) => [q.value, q.id]));
       if (!open.has(11) || !open.has(22)) skip("the model didn't call both at once");

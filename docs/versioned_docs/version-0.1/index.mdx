@@ -86,13 +86,21 @@ Because the next message then goes wrong:
 - The words people saw on the screen were never saved, so the model doesn't know that it said them.
 - If two of three parallel tools had finished, LangGraph throws their results away. The model isn't told what they did, so it may do it again.
 
-Here is the same agent with and without this package. The user stops it while it writes:
+LangGraph's own `RunControl` is made for shutting down servers. It only stops between two steps, so the model or tool that works goes on to its end:
 
-![After the user stops a reply, plain LangGraph has lost the text and the agent asks what Saturday was. With langgraph-stoppable, the text is saved and the agent changes only Sunday.](/examples/writing.png)
+| | Stops right away | Keeps what was done | The next message works |
+|---|---|---|---|
+| Cancel the run | ✓ | ✗ | Only if no tool was working |
+| [LangGraph's `RunControl`](how-it-works.mdx#doesnt-langgraph-have-control-for-this) | ✗ Waits for the model and the tools | ✓ | Only if no tool was about to start |
+| **langgraph-stoppable** | **✓** | **✓** | **✓** |
 
-And while two tools work:
+Here is the same agent, stopped in all three ways. The user stops it while it writes:
 
-![After the user stops two emails, plain LangGraph has lost both results and gets no reply. With langgraph-stoppable, the agent knows that one was sent and that the other may have been.](/examples/tools.png)
+![After the user stops a reply, cancelling has lost the text, and the agent asks what Saturday was. RunControl lets the model write to the end. With langgraph-stoppable, the text up to the stop is saved, and the agent changes only Sunday.](/examples/writing.png)
+
+And while two tools book flights, which takes a while and costs money:
+
+![The user stops while the agent books two flights. Cancelling has lost both results, and the user gets no reply. With RunControl, the second flight is booked anyway. With langgraph-stoppable, the agent knows that one is booked and that the other may be.](/examples/tools.png)
 
 These are pictures of [a demo](https://github.com/elvexai/langgraph-stoppable/tree/main/demo) with a fake model and scripted replies. You can run it without an API key.
 
@@ -116,7 +124,7 @@ Don't pass LangGraph an `AbortSignal` to stop a run. That cancels it, with the p
 | A tool that had finished | Its real result |
 | A tool that was working | "Stopped before it finished. It may or may not have taken effect." |
 | A tool that hadn't started | "Not run: stopped before this call started." |
-| A tool that had just asked the user something, when the stop came | "Not finished: it was waiting for the user's approval, and the conversation went on without it." |
+| A tool that had asked the user something, when the stop or another message came | "Not finished: it was waiting for the user's approval, and the conversation went on without it." |
 | At the end | "[The user stopped you here.]", as a user message |
 
 ## Next

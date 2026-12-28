@@ -59,7 +59,7 @@ If `test_contracts.py` or `contracts.test.ts` fails after an upgrade, LangGraph 
 ## The integration tests
 
 They stop real models of Anthropic, OpenAI and Gemini, and check that each accepts the conversation afterwards. **They cost money**, at most
-about $0.60 for each language. So they never run by themselves, also when you have keys in your shell. CI runs them only for a release.
+about $2.50 for each language if every reply gets as long as it can, and usually far less. So they never run by themselves, also when you have keys in your shell. CI runs them only for a release.
 
 ```bash
 cp .env.sample .env     # then fill in your keys. A provider without a key is skipped
@@ -75,9 +75,18 @@ cd python && op run --env-file ../.env -- uv run pytest -m integration -n 5
 cd js && op run --env-file ../.env -- npm run test:integration
 ```
 
+At the end, they show how many tokens they used and what that cost. On GitHub, it's on the page of the run. Replies that were cut off are not in
+it, because then the providers don't say what they used.
+
+**The models** are in [`scripts/models.json`](scripts/models.json): from each lab the newest one that costs at most $10 for a million output tokens.
+`python3 scripts/models.py` brings them up to date. That's part of [preparing a release](#releases).
+
+Models and prices come from [models.dev](https://models.dev). To try another model once, set `STOPPABLE_ANTHROPIC_MODEL`,
+`STOPPABLE_OPENAI_MODEL` or `STOPPABLE_GEMINI_MODEL`.
+
 ## Pull requests
 
-- **The title starts with what kind of change it is:** `chore:`, `fix:`, `bug:`, `improvement:` or `feature:`, such as `fix: Keep the last word after a stop`. It becomes the commit on `main`.
+- **The title starts with what kind of change it is:** `chore:`, `fix:`, `bug:`, `improvement:` or `feature:`, preferably with the area, such as `fix(python): Keep the last word after a stop`. It becomes the commit on `main`. The area is optional. The usual ones are `python`, `js`, `docs` and `ci`, but any lowercase name without spaces works. [`AGENTS.md`](AGENTS.md#code-and-docs) says when to use which type.
 - **A fix comes with a test** that fails without it.
 - **Both languages behave the same.** If one can't, [`limitations.mdx`](docs/content/limitations.mdx) says why.
 - **Texts that the model reads, marks and message ids stay as they are.** They are saved in people's databases, so a change breaks old conversations.
@@ -120,25 +129,25 @@ Then add who has to approve a release, under **Settings → Environments → rel
 
 ## Releases
 
-A release publishes one of the two packages. **The same number means the same behavior in both languages.** Only the way pre-releases are written differs, because PyPI and npm want it so:
+A release publishes both packages, or only one of them. **The same number means the same behavior in both languages.** Only the way pre-releases are written differs, because PyPI and npm want it so:
 
 | | Python | TypeScript | Tags |
 |---|---|---|---|
 | Pre-release | `0.1.0a1` | `0.1.0-alpha.1` | `python-v0.1.0a1`, `js-v0.1.0-alpha.1` |
 | Release | `0.1.0` | `0.1.0` | `python-v0.1.0`, `js-v0.1.0` |
 
-If a change is only for one language, release only that package. The other one leaves that number out, so `0.1.0a4` can come right after `0.1.0a2`.
+If a change is only for one language, release only that package, with `-f package=python` or `-f package=typescript`. The other one leaves that number out, so `0.1.0a4` can come right after `0.1.0a2`.
 
 1. For Python, change the version in `python/pyproject.toml`, and run `uv lock` there. For TypeScript, run `npm version --no-git-tag-version 0.1.0-alpha.2` in `js/`.
-2. Add what changed to [`CHANGELOG.md`](CHANGELOG.md). In `docs/`, run `npm run new-version 0.1` with the minor version, which [freezes the docs](docs/README.md#versions) for this release. Commit both, and merge.
-3. Start [`release.yml`](.github/workflows/release.yml) with `publish`. It checks that CI has passed for that commit, runs the integration tests, and then publishes:
+2. Run `python3 scripts/models.py`, so that the integration tests use the newest models. If a new one causes trouble that can wait, put the old one back in `scripts/models.json` for this release.
+3. Add what changed to [`CHANGELOG.md`](CHANGELOG.md). In `docs/`, run `npm run new-version 0.1` with the minor version, which [freezes the docs](docs/README.md#versions) for this release. Commit all of this, and merge. That also publishes the docs of the new version, so go on with the next step as soon as the checks on `main` have passed.
+4. Start [`release.yml`](.github/workflows/release.yml) with `publish`. It checks that CI has passed for that commit, runs the integration tests, and then publishes both. If a test or a build of one package fails, neither goes out:
 
    ```bash
-   gh workflow run release.yml -f package=python -f publish=true
+   gh workflow run release.yml -f publish=true
    ```
 
-4. Tag the commit, such as `python-v0.1.0a1`. The tag is only for people, and starts nothing. It can't be moved or deleted later.
-5. Publish the docs: `gh workflow run docs.yml`.
+5. Check on PyPI and npm that the new versions are there. If only one is, run the failed job of the same run again. Then tag the commit for each package that is out, such as `python-v0.1.0a1` and `js-v0.1.0-alpha.1`. A tag is only for people, and starts nothing. It can't be moved or deleted later.
 
 Without `publish`, it only runs the integration tests. With it, **somebody has to approve** on the page of the run before anything is published. The top of `release.yml` says what has to be set up once.
 

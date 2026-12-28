@@ -5,7 +5,7 @@
 # [tool.uv.sources]
 # langgraph-stoppable = { path = "../python" }
 # ///
-"""The same agent twice, with and without langgraph-stoppable. Start it with `uv run app.py`.
+"""The same agent, stopped in three ways. Start it with `uv run app.py`.
 
 It uses a fake model. The readme says how to use a real one.
 """
@@ -30,23 +30,25 @@ from langchain_core.outputs import ChatGenerationChunk
 from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import GraphDrained
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.runtime import RunControl
 from pydantic import BaseModel, Field
 
 from langgraph_stoppable import Stop, astop, mark_of
 from langgraph_stoppable.middleware import StoppableMiddleware
 
-Side = Literal["plain", "stoppable"]
+Side = Literal["cancel", "control", "stoppable"]
 
 
 # --- The tools ---
 
 
 @tool
-async def send_email(to: str) -> str:
-    """Send the plan to somebody."""
-    await asyncio.sleep(0.5 if to == "Ana" else 30)  # sending it to Sam is slow, so that you can stop it
-    return "Sent"
+async def book_flight(person: str) -> str:
+    """Find a flight to Lisbon for somebody, and pay for it."""
+    await asyncio.sleep(1 if person == "Ana" else 6)  # Sam's takes longer, so that you can stop it
+    return "Booked"
 
 
 @tool
@@ -55,35 +57,34 @@ async def book_table(day: str) -> str:
     return "Booked"
 
 
-TOOLS = [send_email, book_table]
+TOOLS = [book_flight, book_table]
 PROMPT = (  # only a real model reads it
     "You help people plan weekends. Keep it short, in plain text without Markdown. "
-    "When somebody asks you to email or book something, call the tools at once, without asking for details."
+    "When somebody asks you to book something, call the tools at once, without asking for details."
 )
 
 
 # --- The model. It's a fake one from LangChain, so the demo is free and needs no key ---
 
 PLAN = """Saturday
-Morning: get lost in the old streets of Alfama.
-Lunch: grilled sardines by the river.
+Lunch: sardines by the river.
 Evening: fado in a tiny bar.
 
 Sunday
-6:00: train to Sintra. Three palaces before lunch.
-13:00: bus to the coast, then a surf lesson.
-17:00: back to Lisbon for four museums.
-21:00: dinner, then dancing until your flight."""
+6:00: three palaces in Sintra.
+13:00: a surf lesson.
+17:00: four museums.
+21:00: dancing until your flight."""
 
-SLOWER = """Saturday stays: Alfama, sardines and fado.
+SLOWER = """Saturday stays: sardines and fado.
 
 Sunday
-Sleep in after the fado.
-Late breakfast: custard tarts in Belém.
-Afternoon: a book and a bench with a view."""
+Sleep in, then custard tarts.
+A bench with a view."""
 
 FORGOT = "I don't have a plan for Saturday yet. What would you like to keep?"
-WHO_GOT_IT = "Ana did. Sam's email was cut off, so it may have gone out too. Shall I send both of them a correction?"
+ONE_BOOKED = "Ana's flight. Sam's was cut off, so it may be booked too. Let's check first, so you don't pay twice."
+BOTH_BOOKED = "Both flights, and both are paid. Shall I try to cancel them?"
 
 
 def call(name: str, **args: str) -> dict[str, Any]:
@@ -94,12 +95,14 @@ def reply(messages: list[BaseMessage]) -> AIMessage:
     """The reply depends only on what the model gets to read. It doesn't know which agent is asking."""
     refuse_like_a_provider(messages)
     if messages[-1].type == "tool":
-        return AIMessage("Both of them have it.")
+        return AIMessage("Both flights are booked.")
     asked = messages[-1].text
-    if "Email" in asked:
-        return AIMessage("Sending it to both.", tool_calls=[call("send_email", to="Ana"), call("send_email", to="Sam")])
-    if "Who got it" in asked:
-        return AIMessage(WHO_GOT_IT)
+    if "flights" in asked:
+        flights = [call("book_flight", person="Ana"), call("book_flight", person="Sam")]
+        return AIMessage("Looking for the best ones.", tool_calls=flights)
+    if "What's booked" in asked:
+        booked = sum(message.type == "tool" and message.text == "Booked" for message in messages)
+        return AIMessage(BOTH_BOOKED if booked == 2 else ONE_BOOKED)
     if "Book" in asked:
         return AIMessage("I found one. Shall I book it?", tool_calls=[call("book_table", day="Saturday")])
     if "Friday" in asked:
@@ -137,7 +140,7 @@ class DemoModel(FakeListChatModel):
             yield ChatGenerationChunk(message=AIMessageChunk(content="", tool_call_chunks=calls))
 
 
-# --- The two agents. This is the whole difference between them ---
+# --- The agents. Cancel and RunControl use the same plain one, and only stop it differently ---
 
 
 def ask_first() -> HumanInTheLoopMiddleware:
@@ -171,11 +174,17 @@ class Message(BaseModel):
 
 def create_app(model: BaseChatModel) -> FastAPI:
     app = FastAPI()
-    agents: dict[Side, CompiledStateGraph] = {"plain": plain_agent(model), "stoppable": stoppable_agent(model)}
+    agents: dict[Side, CompiledStateGraph] = {
+        "cancel": plain_agent(model),
+        "control": plain_agent(model),
+        "stoppable": stoppable_agent(model),
+    }
+    controls: dict[str, RunControl] = {}
     runs: dict[str, asyncio.Task[None]] = {}
 
     async def run(side: Side, thread_id: str, message: Message, events: asyncio.Queue[Event | None]) -> None:
-        control = Stop(run_id=message.run_id) if side == "stoppable" else None
+        control = Stop(run_id=message.run_id) if side == "stoppable" else RunControl()
+        controls[message.run_id] = control
         try:
             async for mode, part in agents[side].astream(
                 {"messages": [("user", message.text)]},
@@ -190,11 +199,13 @@ def create_app(model: BaseChatModel) -> FastAPI:
                         for new in (update or {}).get("messages", []) if isinstance(update, dict | None) else []:
                             for event in tool_events(new):
                                 events.put_nowait(event)
+        except GraphDrained:
+            pass  # how a run ends after `request_drain`, unless that was its last step
         except Exception as error:  # the page shows it, whatever it is
             events.put_nowait({"type": "error", "text": str(error)})
         finally:
             events.put_nowait(None)
-            del runs[message.run_id]
+            del runs[message.run_id], controls[message.run_id]
 
     @app.post("/{side}/threads/{thread_id}/messages")
     async def send(side: Side, thread_id: str, message: Message) -> StreamingResponse:
@@ -207,14 +218,22 @@ def create_app(model: BaseChatModel) -> FastAPI:
 
         return StreamingResponse(lines(), media_type="application/x-ndjson")
 
-    async def stop_plain(thread_id: str, run_id: str) -> None:
+    async def stop_cancel(thread_id: str, run_id: str) -> None:
         if task := runs.get(run_id):
-            task.cancel()  # what you can do without the package
+            task.cancel()
+
+    async def stop_control(thread_id: str, run_id: str) -> None:
+        if control := controls.get(run_id):
+            control.request_drain()
 
     async def stop_stoppable(thread_id: str, run_id: str) -> None:
         await astop(agents["stoppable"], thread(thread_id), run_id=run_id)
 
-    stops: dict[Side, Callable[[str, str], Awaitable[None]]] = {"plain": stop_plain, "stoppable": stop_stoppable}
+    stops: dict[Side, Callable[[str, str], Awaitable[None]]] = {
+        "cancel": stop_cancel,
+        "control": stop_control,
+        "stoppable": stop_stoppable,
+    }
 
     @app.post("/{side}/threads/{thread_id}/runs/{run_id}/stop")
     async def stop(side: Side, thread_id: str, run_id: str) -> None:
@@ -254,7 +273,7 @@ def tool_events(message: BaseMessage) -> list[Event]:
         return [{"type": "result", "id": message.tool_call_id, "text": message.text, "stopped": stopped}]
     if not isinstance(message, AIMessage):
         return []
-    names = {"send_email": "Email to {to}", "book_table": "Table on {day}"}
+    names = {"book_flight": "Flight for {person}", "book_table": "Table on {day}"}
     return [
         {"type": "call", "id": call["id"] or "", "text": names[call["name"]].format(**call["args"])}
         for call in message.tool_calls

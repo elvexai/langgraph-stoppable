@@ -1,10 +1,27 @@
 """Fixtures for more than one file."""
 
+import sys
+
 import pytest
 
 import langgraph_stoppable._resume as resume
 import langgraph_stoppable._shared as shared
+import usage
 from savers import KINDS, Forgets, drop_databases, open_saver
+
+
+def pytest_sessionstart(session):
+    if not hasattr(session.config, "workerinput"):  # not in the processes of pytest-xdist
+        usage.FILE.unlink(missing_ok=True)
+
+
+def pytest_terminal_summary(terminalreporter):
+    if usage.FILE.exists():
+        scripts = usage.FILE.parent.parent / "scripts"
+        sys.path.append(str(scripts))
+        from costs import report
+
+        terminalreporter.write_line("\n" + report(usage.FILE))
 
 
 def pytest_sessionfinish():

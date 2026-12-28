@@ -248,6 +248,26 @@ async def _save_start(kind: type[Runs]) -> None:
     await runs.write(_id_after(last.id if last else None), 0, working=False, step=step)
 
 
+def save_mark(mark: str, id: str) -> None:
+    """Notes something about an interrupt, for `repair`. LangGraph for Python doesn't save that somebody resumed it
+    with `Command(resume={id: value})` until the tool ends. If the server dies before that, it would look open, and
+    the model would read that the tool never did anything.
+    """
+    now(_save_mark(BlockingRuns, mark, id))
+
+
+async def asave_mark(mark: str, id: str) -> None:
+    """`save_mark` for async code."""
+    await _save_mark(Runs, mark, id)
+
+
+async def _save_mark(kind: type[Runs], mark: str, id: str) -> None:
+    if (place := _place(kind)) is None or place[1] is None:
+        return
+    runs, step = place
+    await runs._put_writes(runs._config(step, ""), mark, id, f"{mark}{id}")
+
+
 class Shared:
     """The part of a `Stop` that other servers see."""
 
