@@ -1,7 +1,8 @@
 /** What is wrong with a conversation after a run broke off, and how to repair it. */
 
 import { AIMessage, type BaseMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
-import { type BaseCheckpointSaver, getConfig } from "@langchain/langgraph";
+import { AsyncLocalStorageProviderSingleton } from "@langchain/core/singletons";
+import { type BaseCheckpointSaver, getConfig, interrupt, isGraphInterrupt } from "@langchain/langgraph";
 
 import { log } from "./log.js";
 
@@ -208,8 +209,11 @@ function turnsOf(messages: readonly BaseMessage[]): Turn[] | undefined {
 }
 
 const INTERNAL = /^(__|branch:)/; // what LangGraph writes for itself
+const NEXT = /^branch:to:/; // the start of the channel that starts a node
 
-type Writes = NonNullable<NonNullable<Awaited<ReturnType<BaseCheckpointSaver["getTuple"]>>>["pendingWrites"]>;
+type Saved = NonNullable<Awaited<ReturnType<BaseCheckpointSaver["getTuple"]>>>;
+type Checkpoint = Saved["checkpoint"];
+type Writes = NonNullable<Saved["pendingWrites"]>;
 
 /** Finds results that LangGraph saved and then dropped, and the calls that only waited for the user. */
 async function savedResults(
@@ -240,7 +244,7 @@ async function savedResults(
         }
       }
       // `resume` saves its values with the outermost graph, so inside another one nobody knows
-      if (place === "") waiting ??= whoWaits(ids, found, saved.checkpoint.channel_values[SENDS], writes);
+      if (place === "") waiting ??= whoWaits(ids, found, saved.checkpoint, writes);
       if (found.size === ids.size) return { found, waiting: new Set() };
     }
   }
@@ -255,10 +259,12 @@ async function savedResults(
 function whoWaits(
   wanted: ReadonlyMap<string, string>,
   found: ReadonlyMap<string, ToolMessage>,
-  sends: unknown,
+  checkpoint: Checkpoint,
   writes: Writes,
 ): ReadonlySet<string> | undefined {
-  const sent = Array.isArray(sends) ? sends.map((send) => sentCall(send?.args)) : [];
+  const saved = checkpoint.channel_values[SENDS];
+  const sends: { node?: string; args?: unknown }[] = Array.isArray(saved) ? saved : [];
+  const sent = sends.map((send) => sentCall(send.args));
   const started = sent.flatMap((id) => (id !== undefined && wanted.has(id) ? [id] : []));
   const asked = writes.flatMap(([task, channel, value]) =>
     channel === INTERRUPT ? [{ task, its: [value].flat() as { id?: string; value?: unknown }[] }] : [],
@@ -273,22 +279,46 @@ function whoWaits(
     }),
   );
   const wentOn = new Set(writes.flatMap(([task, channel]) => (channel === INTERRUPT ? [] : [task])));
-  const still = asked.filter(({ task, its }) => !wentOn.has(task) && !its.some(({ id }) => id && given.has(id)));
+  // If a subagent asked, it may have done something before that. Its interrupts have ids of its own
+  const next = Object.keys(checkpoint.channel_versions).map((channel) => channel.replace(NEXT, ""));
+  const nodes = new Set([...sends.map((send) => send.node), ...next]);
+  const still = asked.filter(({ task, its }) => {
+    if (wentOn.has(task)) return false;
+    const own = new Set([...nodes].map((node) => interruptId(`${node}:${task}`)));
+    return its.every(({ id }) => id !== undefined && own.has(id) && !given.has(id));
+  });
   if (started.length) {
     // Nothing says which task has which call. So everything that is left has to wait
     const left = started.filter((id) => !found.has(id));
     return new Set(sent.every((id) => id !== undefined) && still.length === left.length ? left : []);
   }
   // LangChain's middleware asks before any tool starts, and says which ones it asks about
-  const names = new Set(
-    still.flatMap(({ its }) =>
-      its.flatMap(({ value }) => {
-        const actions = (value as { actionRequests?: { name: string }[] } | undefined)?.actionRequests;
-        return Array.isArray(actions) ? actions.map((action) => action.name) : [];
-      }),
-    ),
-  );
+  const names = new Set(still.flatMap(({ its }) => its.flatMap(({ value }) => askedAbout(value))));
   return new Set([...wanted].flatMap(([id, name]) => (names.has(name) ? [id] : [])));
+}
+
+/** The names of the tools that LangChain's middleware asked about. Other interrupts can hold anything. */
+function askedAbout(value: unknown): unknown[] {
+  const actions = (value as { actionRequests?: unknown } | null | undefined)?.actionRequests;
+  return Array.isArray(actions) ? actions.map((action) => action?.name) : [];
+}
+
+/**
+ * The id of the first interrupt of a task, from `node:task id`. LangGraph.js doesn't export how it makes that, so ask
+ * for an interrupt there. `undefined` if a later version does it in another way.
+ */
+export function interruptId(namespace: string): string | undefined {
+  const configurable = {
+    checkpoint_ns: namespace,
+    __pregel_checkpointer: true,
+    __pregel_scratchpad: { interruptCounter: -1, resume: [] },
+  };
+  try {
+    AsyncLocalStorageProviderSingleton.runWithConfig({ configurable }, () => interrupt(null));
+  } catch (error) {
+    if (isGraphInterrupt(error)) return error.interrupts[0]?.id;
+  }
+  return undefined;
 }
 
 /** The id of the tool call that a `ToolNode` got with a `Send`. `undefined` if there isn't exactly one. */

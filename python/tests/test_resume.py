@@ -305,6 +305,73 @@ async def test_a_stop_while_it_saves_that_a_tool_was_approved():
     assert await after_a_new_message(graph) == ["unfinished"]
 
 
+@pytest.mark.parametrize("how", ["tool", "middleware"])
+async def test_a_new_message_while_a_subagent_waits(how):
+    """The subagent may have done something before it asked."""
+    paid = []
+
+    @tool
+    def pay() -> str:
+        "p"
+        paid.append("first")
+        return "paid"
+
+    @tool
+    def helper() -> str:
+        "h"
+        return interrupt("more?") if how == "tool" else "helped"
+
+    inner = Scripted(turns=[ai("", tc("pay")), ai("", tc("helper")), ai("done")], seen=[])
+    middleware = [HumanInTheLoopMiddleware(interrupt_on={"helper": True})] if how == "middleware" else []
+    subagent = create_agent(inner, [pay, helper], middleware=middleware)
+
+    @tool("helper")
+    async def delegate() -> str:
+        "d"
+        return (await subagent.ainvoke({"messages": [HumanMessage("go")]}))["messages"][-1].text
+
+    for shape in ("agent", "own toolnode"):
+        paid.clear()
+        inner.turns[:] = [ai("", tc("pay")), ai("", tc("helper")), ai("done")]
+        inner.seen.clear()
+        saver, model = InMemorySaver(), Scripted(turns=[ai("", tc("helper")), ai("fine")], seen=[])
+        if shape == "agent":
+            graph = create_agent(model, [delegate], middleware=[StoppableMiddleware(saver)], checkpointer=saver)
+        else:
+            graph = own_graph(shape, model, [delegate], saver, 5)
+        await graph.ainvoke({"messages": [HumanMessage("hi")]}, CONFIG, control=Stop())
+        assert await aopen_interrupts(graph, CONFIG) and paid == ["first"]
+        assert await after_a_new_message(graph) == ["unfinished"]
+
+
+@pytest.mark.parametrize("requests", [None, "pay", [None, {}, {"name": None}, {"name": ["pay"]}]])
+async def test_a_new_message_after_an_interrupt_that_only_looks_like_one_of_middleware(requests):
+    @tool
+    def pay() -> str:
+        "p"
+        return interrupt({"action_requests": requests})
+
+    model = Scripted(turns=[ai("", tc("pay")), ai("fine")], seen=[])
+    graph = own_graph("own toolnode", model, [pay], InMemorySaver(), 5)
+    await graph.ainvoke({"messages": [HumanMessage("hi")]}, CONFIG)
+    assert await after_a_new_message(graph) == ["unfinished"]
+
+
+async def test_each_tool_only_saves_its_own_approval():
+    saved = []
+
+    class Counts(InMemorySaver):
+        async def aput_writes(self, config, writes, *args, **kwargs):
+            saved.extend(value for channel, value in writes if channel == "__stoppable_resumed__")
+            await super().aput_writes(config, writes, *args, **kwargs)
+
+    paid = []
+    graph = bank(paid, Counts(), "a", "b", "c")
+    ids = await ask(graph)
+    await go(graph, Command(resume=dict.fromkeys(ids.values(), "yes")))
+    assert sorted(paid) == ["a", "b", "c"] and sorted(saved) == sorted(ids.values())
+
+
 async def test_a_new_message_after_a_decision_whose_run_never_showed_up():
     """The server that had the decision died, and nobody knows how far it got."""
     graph = bank([], InMemorySaver(), "a", "b")

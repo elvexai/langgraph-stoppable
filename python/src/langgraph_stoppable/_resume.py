@@ -20,12 +20,12 @@ from langgraph.checkpoint.base import BaseCheckpointSaver, PendingWrite
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.pregel import Pregel
-from langgraph.types import Command, Interrupt, PregelTask, StateSnapshot
+from langgraph.types import Command, PregelTask, StateSnapshot
 
 from . import _shared
 from ._calls import Resume
 from ._log import fields, log
-from ._messages import GIVEN, RESUME, SENDS, calls_of
+from ._messages import GIVEN, RESUME, SENDS, calls_of, interrupt_id
 from ._shared import ANY_CALL, UNSURE, WAS_STOPPED, BlockingRuns, Run, Runs, now, stop_here
 
 JsonValue: TypeAlias = "str | int | float | bool | list[JsonValue] | dict[str, JsonValue] | None"
@@ -480,7 +480,7 @@ async def _lost(io: _Awaiting, state: StateSnapshot, given: dict[str, JsonValue]
         if any(task_id == task.id and channel == RESUME for task_id, channel, _ in writes):
             namespace = snapshot.config["configurable"].get("checkpoint_ns", "")
             path = f"{namespace}|{task.name}:{task.id}" if namespace else f"{task.name}:{task.id}"
-            lost.pop(Interrupt.from_ns(None, path).id, None)  # the first interrupt of this task
+            lost.pop(interrupt_id(path), None)  # the first interrupt of this task
     return lost
 
 

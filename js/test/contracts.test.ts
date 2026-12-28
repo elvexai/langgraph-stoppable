@@ -15,6 +15,7 @@ import { createAgent, createMiddleware } from "langchain";
 import { currentStop, Stop, stopped } from "langgraph-stoppable";
 import { expect, test } from "vitest";
 import { z } from "zod";
+import { interruptId } from "../src/messages.js";
 import { ai, Scripted, tc } from "./fakes.js";
 import { CONFIG, say } from "./helpers.js";
 
@@ -156,4 +157,27 @@ test("LangGraph ignores saved writes of tasks that it doesn't know", async () =>
   const before = await graph.getState(CONFIG);
   await checkpointer.putWrites(before.config, [["__stoppable_resume__", { x: "y" }]], "nobody");
   expect(await graph.getState(CONFIG)).toEqual(before);
+});
+
+test("the id of an interrupt says which task it belongs to", async () => {
+  const checkpointer = new MemorySaver();
+  const inner = new StateGraph(MessagesAnnotation)
+    .addNode("asks", () => interrupt("?") as typeof empty)
+    .addEdge(START, "asks")
+    .compile();
+  const graph = new StateGraph(MessagesAnnotation)
+    .addNode("asks", () => interrupt("?") as typeof empty)
+    .addNode("calls", async () => inner.invoke(empty))
+    .addEdge(START, "asks")
+    .addEdge(START, "calls")
+    .compile({ checkpointer });
+  await graph.invoke(empty, CONFIG);
+  const { tasks } = await graph.getState(CONFIG);
+  const own = tasks.map((task) => [task.name, task.interrupts[0]?.id === interruptId(`${task.name}:${task.id}`)]);
+  expect(Object.fromEntries(own)).toEqual({ asks: true, calls: false });
+  const saved = await checkpointer.getTuple(CONFIG);
+  expect(saved?.pendingWrites?.filter(([, channel]) => channel === "__interrupt__")).toHaveLength(2);
+  expect(Object.keys(saved?.checkpoint.channel_versions ?? {})).toEqual(
+    expect.arrayContaining(["branch:to:asks", "branch:to:calls"]),
+  );
 });

@@ -108,9 +108,9 @@ Only the visible text is saved, as a plain string with its streamed id. That was
 | It waited for approval | It waited for approval, and the conversation went on without it |
 | Its arguments were cut off | It wasn't run |
 
-"It waited for approval" needs proof, too, because a model that believes it may pay a second time. After a new message, the saved step shows it: the interrupt is there, and nothing else of that task, and no resume value. If the calls have tasks of their own, each one that has no result has to wait, because nothing says which task has which call. If no tool has started yet, LangChain's middleware asked, and its interrupt has the names of the tools. In all other cases, the model reads that it may or may not have taken effect.
+"It waited for approval" needs proof, too, because a model that believes it may pay a second time. After a new message, the saved step shows it: the interrupt is there, and nothing else of that task, and no resume value. The id of the interrupt is made from the task, so it also shows whether the tool itself asked. A subagent in the tool may have done something before it asked. If the calls have tasks of their own, each one that has no result has to wait, because nothing says which task has which call. If no tool has started yet, LangChain's middleware asked, and its interrupt has the names of the tools. In all other cases, the model reads that it may or may not have taken effect.
 
-`aresume` saves each decision first, so that shows after a crash. LangGraph for Python doesn't save `Command(resume={id: value})` before the tool ends. So `atool_call` saves the id before it runs a tool that was resumed like that.
+`aresume` saves each decision first, so that shows after a crash. LangGraph for Python doesn't save `Command(resume={id: value})` before the tool ends. So `atool_call` saves the id of the tool's own interrupt before it runs a tool that was resumed like that.
 
 "Not run" needs proof. A run only knows about its own calls, so it never says that about a call from an earlier run.
 

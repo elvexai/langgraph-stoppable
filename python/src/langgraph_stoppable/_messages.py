@@ -10,8 +10,9 @@ from typing import Any, Literal
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.runnables.config import ensure_config
-from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple, PendingWrite
+from langgraph.checkpoint.base import BaseCheckpointSaver, Checkpoint, CheckpointTuple, PendingWrite
 from langgraph.runtime import get_runtime
+from langgraph.types import Interrupt
 
 from ._log import fields, log
 
@@ -304,15 +305,16 @@ class _Saved:
                     self.found.setdefault(message.tool_call_id, message)
         # `resume` saves its values with the outermost graph, so inside another one nobody knows
         if not self._looked and not saved.config["configurable"].get("checkpoint_ns"):
-            waiting = self._who_waits(saved.checkpoint["channel_values"].get(SENDS) or [], writes)
+            waiting = self._who_waits(saved.checkpoint, writes)
             self._looked, self.waiting = waiting is not None, waiting or frozenset()
         return len(self.found) == len(self.wanted)
 
-    def _who_waits(self, sends: Sequence[Any], writes: Sequence[PendingWrite]) -> frozenset[str] | None:
+    def _who_waits(self, checkpoint: Checkpoint, writes: Sequence[PendingWrite]) -> frozenset[str] | None:
         """The calls that waited for the user when the conversation went on. `None` if this isn't where that was.
 
         A tool that was resumed may have done its work. So this only names a call if nothing speaks against it.
         """
+        sends = checkpoint["channel_values"].get(SENDS) or []
         sent = [_sent_calls(send) for send in sends]
         started = {c["id"] for calls in sent for c in calls} & self.wanted
         asked = {task: value for task, channel, value in writes if channel == INTERRUPT}
@@ -323,16 +325,33 @@ class _Saved:
         given = {value["id"] for _, channel, value in writes if channel == GIVEN}
         given |= {value for _, channel, value in writes if channel == GIVEN_ELSEWHERE}
         went_on = {task for task, channel, _ in writes if channel != INTERRUPT}
-        still = [its for task, its in asked.items() if task not in went_on and not any(i.id in given for i in its)]
+        # If a subagent asked, it may have done something before that. Its interrupts have ids of its own
+        nodes = {s.node for s in sends} | {c.removeprefix(_NEXT) for c in checkpoint["channel_versions"]}
+        still = [
+            its
+            for task, its in asked.items()
+            if task not in went_on and {i.id for i in its} <= {interrupt_id(f"{n}:{task}") for n in nodes} - given
+        ]
         if started:
             # Nothing says which task has which call. So everything that is left has to wait
             left = started - self.found.keys()
             alone = all(len(calls) == 1 for calls in sent)
             return frozenset(left) if alone and len(still) == len(left) else frozenset()
         # LangChain's middleware asks before any tool starts, and says which ones it asks about
-        values = [i.value for its in still for i in its if isinstance(i.value, dict)]
-        names = {action["name"] for value in values for action in value.get("action_requests", ())}
+        names = {name for its in still for i in its for name in _asked_about(i.value)}
         return frozenset(c for c, name in self._names.items() if name in names)
+
+
+def interrupt_id(namespace: str) -> str:
+    """The id of the first interrupt of a task: `node:task id`, after those of the graphs that it's in."""
+    return Interrupt.from_ns(None, namespace).id
+
+
+def _asked_about(value: object) -> list[str]:
+    """The names of the tools that LangChain's middleware asked about. Other interrupts can hold anything."""
+    actions = value.get("action_requests") if isinstance(value, dict) else None
+    names = [a.get("name") for a in actions if isinstance(a, dict)] if isinstance(actions, list) else []
+    return [name for name in names if isinstance(name, str)]
 
 
 def _sent_calls(send: Any) -> list[dict[str, Any]]:
@@ -344,3 +363,4 @@ def _sent_calls(send: Any) -> list[dict[str, Any]]:
 
 
 _INTERNAL = ("__", "branch:")  # what LangGraph writes for itself
+_NEXT = "branch:to:"  # the start of the channel that starts a node

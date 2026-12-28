@@ -153,6 +153,48 @@ describe("a new message", () => {
     });
   });
 
+  // The subagent may have done something before it asked
+  describe.each(["agent", "own toolnode"] as const)("while a subagent waits, in %s", (shape) => {
+    test.each(["tool", "middleware"])("asked by its %s", async (how) => {
+      const paid: string[] = [];
+      const pay = tool(() => String(paid.push("first")), { name: "pay", schema });
+      const work = () => (how === "tool" ? (interrupt("more?") as string) : "helped");
+      const helper = tool(work, { name: "helper", schema });
+      const inner = new Scripted({ turns: [ai("", tc("pay")), ai("", tc("helper")), ai("done")] });
+      const asks = how === "middleware" ? [humanInTheLoopMiddleware({ interruptOn: { helper: true } })] : [];
+      const subagent = createAgent({ model: inner, tools: [pay, helper], middleware: asks });
+      const delegate = tool(
+        async () => {
+          await subagent.invoke(say());
+          return "done";
+        },
+        { name: "helper", schema },
+      );
+      const checkpointer = new MemorySaver();
+      const model = new Scripted({ turns: [ai("", tc("helper")), ai("fine")] });
+      const middleware = [stoppableMiddleware({ checkpointer })];
+      const graph =
+        shape === "agent"
+          ? (createAgent({ model, tools: [delegate], middleware, checkpointer }) as unknown as Runs)
+          : (ownGraph(shape, model, [delegate], checkpointer, 5000) as unknown as Runs);
+      await graph.invoke(say(), { ...CONFIG, control: new Stop() });
+      expect(await openInterrupts(graph, CONFIG)).toHaveLength(1);
+      expect(paid).toEqual(["first"]);
+      expect(await afterANewMessage(graph)).toEqual(["unfinished"]);
+    });
+  });
+
+  test.each([[null], ["pay"], [[null, {}, { name: null }, { name: ["pay"] }]]])(
+    "after an interrupt that only looks like one of middleware: %j",
+    async (actionRequests) => {
+      const pay = tool(() => interrupt({ actionRequests }) as string, { name: "pay", schema });
+      const model = new Scripted({ turns: [ai("", tc("pay")), ai("fine")] });
+      const graph = ownGraph("own toolnode", model, [pay], new MemorySaver(), 5000) as unknown as Runs;
+      await graph.invoke(say(), CONFIG);
+      expect(await afterANewMessage(graph)).toEqual(["unfinished"]);
+    },
+  );
+
   test("after a decision whose run never showed up: nobody knows how far it got", async () => {
     const { graph } = bank(["a", "b"]);
     const ids = await ask(graph);

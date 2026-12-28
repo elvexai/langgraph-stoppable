@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable, Coroutine, Generator, Iterable
+from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
 from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -249,26 +249,25 @@ async def _save_start(kind: type[Runs]) -> None:
     await runs.write(_id_after(last.id if last else None), 0, working=False, step=step)
 
 
-def save_resumed(ids: Iterable[str]) -> None:
+def save_resumed(id: str) -> None:
     """For a tool in a run that was resumed without `resume`, which would have saved that.
 
     LangGraph only saves it when the tool ends. If the server dies before that, the interrupt would look open, and
     the model would read that the tool never did anything.
     """
-    now(_save_resumed(BlockingRuns, ids))
+    now(_save_resumed(BlockingRuns, id))
 
 
-async def asave_resumed(ids: Iterable[str]) -> None:
+async def asave_resumed(id: str) -> None:
     """`save_resumed` for async code."""
-    await _save_resumed(Runs, ids)
+    await _save_resumed(Runs, id)
 
 
-async def _save_resumed(kind: type[Runs], ids: Iterable[str]) -> None:
+async def _save_resumed(kind: type[Runs], id: str) -> None:
     if (place := _place(kind)) is None or place[1] is None:
         return
     runs, step = place
-    for id in ids:
-        await runs._put_writes(runs._config(step, ""), GIVEN_ELSEWHERE, id, f"{GIVEN_ELSEWHERE}{id}")
+    await runs._put_writes(runs._config(step, ""), GIVEN_ELSEWHERE, id, f"{GIVEN_ELSEWHERE}{id}")
 
 
 class Shared:
