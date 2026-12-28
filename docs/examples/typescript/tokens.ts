@@ -5,7 +5,7 @@ import { countTokensApproximately, type ReactAgent } from "langchain";
 import type { Stop } from "langgraph-stoppable";
 
 // #region count
-/** Guesses while a reply is written. Once it's complete, the numbers of the provider replace the guess. */
+/** Guesses while a reply is written. Then the numbers of the provider replace the guess, if it gives any. */
 class TokenCount extends BaseCallbackHandler {
   name = "token_count";
   override awaitHandlers = true;
@@ -22,8 +22,11 @@ class TokenCount extends BaseCallbackHandler {
 
   override handleLLMEnd(result: LLMResult, runId: string) {
     const reply = result.generations[0]?.[0] as ChatGeneration | undefined;
-    const usage = (reply?.message as AIMessage | undefined)?.usage_metadata;
+    const message = reply?.message as AIMessage | undefined;
+    const usage = message?.usage_metadata;
+    const call = this.calls.get(runId);
     if (usage) this.calls.set(runId, { input: usage.input_tokens, output: usage.output_tokens });
+    else if (call && message) call.output = message.text.length / 4; // it may have come in one piece
   }
 }
 

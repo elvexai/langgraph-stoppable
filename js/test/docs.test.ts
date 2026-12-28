@@ -2,6 +2,7 @@
 
 import { AIMessage, type BaseMessage, HumanMessage } from "@langchain/core/messages";
 import type { StructuredToolInterface } from "@langchain/core/tools";
+import { FakeListChatModel } from "@langchain/core/utils/testing";
 import { InMemoryStore, MemorySaver, MessagesAnnotation, START, StateGraph } from "@langchain/langgraph";
 import { createAgent, humanInTheLoopMiddleware, type ReactAgent, tool } from "langchain";
 import { currentStop, markOf, openInterrupts, resume, Stop, stop } from "langgraph-stoppable";
@@ -219,6 +220,16 @@ test("counts tokens", async () => {
   expect(input).toBeGreaterThanOrEqual(100);
   expect(input).toBeLessThanOrEqual(110);
   expect(output).toBe(Math.round(reply.text.length / 4));
+});
+
+test("counts tokens of a provider that sends no numbers", async () => {
+  const model = new FakeListChatModel({ responses: ["a complete reply"] });
+  model.disableStreaming = true;
+  const checkpointer = new MemorySaver();
+  const graph = createAgent({ model, tools: [], middleware: [stoppableMiddleware({ checkpointer })], checkpointer });
+  const { input, output } = await tokens.send(graph as unknown as ReactAgent, "1", "hi", new Stop());
+  expect(input).toBeGreaterThan(0);
+  expect(output).toBe("a complete reply".length / 4);
 });
 
 // The step that works ends, and another server goes on after it. Unless the user had stopped the run.

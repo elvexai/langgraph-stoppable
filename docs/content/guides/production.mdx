@@ -131,13 +131,13 @@ Text that was on the screen and not saved yet, and what a subgraph did in that t
 
 ## Count tokens and costs
 
-Most providers only say at the end of a reply how many tokens it used. **After a stop, that end never comes.** So the numbers of that reply are missing: the saved message has no `usage_metadata`, and tools that add up tokens don't count it. You may still have to pay for it. Replies that were complete before the stop have their numbers.
+Most providers only say at the end of a reply how many tokens it used. **After a stop, that end never comes.** So the numbers of that reply are missing: the saved message has no `usage_metadata`, and tools that add up tokens don't count it. You may still have to pay for it. Replies that were complete before the stop have their numbers, if your provider sends any.
 
-There is no way to get the exact numbers in your app. If you need some, for example for a limit per user, guess them while the reply is written:
+There is no way to get the exact numbers in your app. If a rough number is enough, for example to see who uses a lot, guess while the reply is written:
 
 <Example python="tokens.py" typescript="tokens.ts" name="count" />
 
-**The guess can be far too low.** It doesn't know about the descriptions of your tools, about images, or about what the model thought before it wrote. For exact costs, use the reports of your provider.
+**The guess can be far too low.** It doesn't know about the descriptions of your tools, about images, or about what the model thought before it wrote. The example also only gives it at the end of a run. So don't use it for a limit that nobody may go over. For exact costs, use the reports of your provider.
 
 ## When you shut down a server
 

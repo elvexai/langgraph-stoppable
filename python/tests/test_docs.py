@@ -12,6 +12,7 @@ import httpx
 import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware import HumanInTheLoopMiddleware
+from langchain_core.language_models import GenericFakeChatModel
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
@@ -77,23 +78,32 @@ async def test_agent():
     assert len(asyncio.all_tasks()) == 1  # nobody listens any more
 
 
-async def test_counts_tokens():
+async def test_counts_tokens(monkeypatch):
+    counts, new = [], tokens.TokenCount
+    monkeypatch.setattr(tokens, "TokenCount", lambda: counts.append(new()) or counts[-1])
     make, script, _ = CASES["responses"]
-    async with Server() as server:
+    async with Server() as server, asyncio.timeout(10), asyncio.TaskGroup() as group:
         graph = build_agent(make(server.url), [], InMemorySaver())
-        server.reset([list(script(1, []))], 999)
+        events = list(script(1, []))
+        server.reset([events], 999)
         assert await tokens.send(graph, "1", "hi", Stop()) == (5, 5), "what the provider said"
-        events = list(script(2, []))
+        text = (await graph.aget_state(CONFIG)).values["messages"][1].text
         server.reset([events], len(events) - 2)  # all of the text, but not the end
         control = Stop()
-        run = asyncio.create_task(tokens.send(graph, "2", "x" * 400, control))
-        await server.dry.wait()
-        await asyncio.sleep(0.05)
+        run = group.create_task(tokens.send(graph, "2", "x" * 400, control))
+        await until(lambda: len(counts) == 2 and sum(counts[1].output.values()) == len(text) / 4 > 0)
         control.stop()
         input, output = await run
     messages = (await graph.aget_state({"configurable": {"thread_id": "2"}})).values["messages"]
-    assert messages[1].text and not messages[1].usage_metadata, "a stop loses the numbers"
-    assert 100 <= input <= 110 and output == round(len(messages[1].text) / 4) > 0
+    assert messages[1].text == text and not messages[1].usage_metadata, "a stop loses the numbers"
+    assert 100 <= input <= 110 and output == round(len(text) / 4)
+
+
+async def test_counts_tokens_of_a_provider_that_sends_no_numbers():
+    model = GenericFakeChatModel(messages=iter([ai("a complete reply")]), disable_streaming=True)
+    graph = build_agent(model, [], InMemorySaver())
+    input, output = await tokens.send(graph, "1", "hi", Stop())
+    assert input > 0 and output == len("a complete reply") / 4
 
 
 async def test_stop_before_the_run_begins():

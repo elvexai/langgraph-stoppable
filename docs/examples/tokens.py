@@ -12,7 +12,9 @@ from langgraph_stoppable import Stop
 
 # #region count
 class TokenCount(BaseCallbackHandler):
-    """Guesses while a reply is written. Once it's complete, the numbers of the provider replace the guess."""
+    """Guesses while a reply is written. Then the numbers of the provider replace the guess, if it gives any."""
+
+    run_inline = True  # so that no text is missing when the run stops
 
     def __init__(self) -> None:
         self.input: dict[UUID, float] = {}  # for each model call
@@ -30,9 +32,13 @@ class TokenCount(BaseCallbackHandler):
 
     def on_llm_end(self, response: LLMResult, *, run_id: UUID, **kwargs: Any) -> None:
         reply = response.generations[0][0]
-        if isinstance(reply, ChatGeneration) and isinstance(reply.message, AIMessage) and reply.message.usage_metadata:
-            self.input[run_id] = reply.message.usage_metadata["input_tokens"]
-            self.output[run_id] = reply.message.usage_metadata["output_tokens"]
+        if not isinstance(reply, ChatGeneration) or not isinstance(reply.message, AIMessage):
+            return
+        if usage := reply.message.usage_metadata:
+            self.input[run_id] = usage["input_tokens"]
+            self.output[run_id] = usage["output_tokens"]
+        else:
+            self.output[run_id] = len(reply.message.text) / 4  # it may have come in one piece
 
 
 async def send(agent: CompiledStateGraph, thread_id: str, text: str, control: Stop) -> tuple[int, int]:
