@@ -140,7 +140,7 @@ If a change is only for one language, release only that package, with `-f packag
 
 1. For Python, change the version in `python/pyproject.toml`, and run `uv lock` there. For TypeScript, run `npm version --no-git-tag-version 0.1.0-alpha.2` in `js/`.
 2. Run `python3 scripts/models.py`, so that the integration tests use the newest models. If a new one causes trouble that can wait, put the old one back in `scripts/models.json` for this release.
-3. Add what changed to [`CHANGELOG.md`](CHANGELOG.md). In `docs/`, run `npm run new-version 0.1` with the minor version, which [freezes the docs](docs/README.md#versions) for this release. Commit all of this, and merge. That also publishes the docs of the new version, so go on with the next step right away.
+3. Add what changed to [`CHANGELOG.md`](CHANGELOG.md). In `docs/`, run `npm run new-version 0.1` with the minor version, which [freezes the docs](docs/README.md#versions) for this release. Commit all of this, and merge. That also publishes the docs of the new version, so go on with the next step as soon as the checks on `main` have passed.
 4. Start [`release.yml`](.github/workflows/release.yml) with `publish`. It checks that CI has passed for that commit, runs the integration tests, and then publishes both. If a test or a build of one package fails, neither goes out:
 
    ```bash
