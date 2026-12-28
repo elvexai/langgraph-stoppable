@@ -5,10 +5,11 @@
 #   gh workflow run release.yml -f package=python -f publish=true    only one of them
 #
 # It does this:
-#   1. checks that ci.yml has passed for this commit
+#   1. checks that ci.yml has passed for this commit, and with "publish", that CHANGELOG.md has the new versions
 #   2. runs the integration tests, which call the real providers (at most about $2.50 for each language). With "publish", it also builds the
 #      package at the same time
 #   3. with "publish": publishes the version that is in the code. If a test or a build of one failed, neither goes out
+#   4. creates the tag and the GitHub release of each package that was published
 #
 # A tag starts nothing. Before anything is published, somebody has to approve it on the page of the run.
 #
@@ -40,6 +41,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       checks: read
+      contents: read
     steps:
       - if: ${{ inputs.publish && github.ref != 'refs/heads/main' }}
         run: |
@@ -53,6 +55,16 @@ jobs:
             echo "::error::ci.yml has to pass for this commit first. The check \"ok\" is: ${result:-missing or still running}"
             exit 1
           fi
+      # Fails if CHANGELOG.md says nothing about the new version. Better now than after publishing
+      - if: inputs.publish
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - if: inputs.publish && inputs.package != 'typescript'
+        run: python3 scripts/github_release.py python
+      - if: inputs.publish && inputs.package != 'python'
+        run: python3 scripts/github_release.py js
 
   integration-python:
     if: inputs.package != 'typescript'
@@ -195,3 +207,23 @@ jobs:
       # "latest" is what `npm install` gives everybody. There are only pre-releases so far, so they get it too, and npm
       # wants the tag to be named for those. After 0.1.0, publish pre-releases with "--tag next"
       - run: npm publish ./*.tgz --access public --tag latest
+
+  # In a job of its own, because it's the only one that can write to the repository
+  github-releases:
+    if: ${{ !cancelled() && (needs.publish-python.result == 'success' || needs.publish-typescript.result == 'success') }}
+    needs: [publish-python, publish-typescript]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the notes need the commits since the last tag
+          persist-credentials: false
+      - if: needs.publish-python.result == 'success'
+        run: python3 scripts/github_release.py python --create
+      - if: ${{ !cancelled() && needs.publish-typescript.result == 'success' }}
+        run: python3 scripts/github_release.py js --create
