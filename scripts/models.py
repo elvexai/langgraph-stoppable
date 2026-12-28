@@ -1,15 +1,13 @@
 """Which models the integration tests use: from each lab the newest one that isn't too expensive.
 
-    python3 scripts/models.py            # brings models.json up to date
-    python3 scripts/models.py --check    # only fails if a newer one is out, or a price has changed
+    python3 scripts/models.py    # brings models.json up to date. Part of preparing a release
 
 https://models.dev is a public list with release dates and prices, and needs no key. The result is saved in a file, so
-that a release never changes the model by itself.
+that you see in the pull request when a model changes.
 """
 
 import json
 import re
-import sys
 import urllib.request
 from pathlib import Path
 
@@ -57,10 +55,6 @@ def main() -> None:
     before = json.loads(FILE.read_text()) if FILE.exists() else {}
     for name, model in now.items():
         print(f"{name}: {model}" + ("" if before.get(name) == model else f"  <- was {before.get(name)}"))
-    if now == before:
-        return
-    if "--check" in sys.argv:
-        sys.exit("scripts/models.json is out of date. Run python3 scripts/models.py, and then the integration tests.")
     FILE.write_text(json.dumps(now, indent=2) + "\n")
 
 
