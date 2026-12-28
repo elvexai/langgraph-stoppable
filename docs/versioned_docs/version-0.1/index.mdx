@@ -116,7 +116,7 @@ Don't pass LangGraph an `AbortSignal` to stop a run. That cancels it, with the p
 | A tool that had finished | Its real result |
 | A tool that was working | "Stopped before it finished. It may or may not have taken effect." |
 | A tool that hadn't started | "Not run: stopped before this call started." |
-| A tool that had just asked the user something, when the stop came | "Not finished: it was waiting for the user's approval, and the conversation went on without it." |
+| A tool that had asked the user something, when the stop or another message came | "Not finished: it was waiting for the user's approval, and the conversation went on without it." |
 | At the end | "[The user stopped you here.]", as a user message |
 
 ## Next

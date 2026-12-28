@@ -129,25 +129,25 @@ Then add who has to approve a release, under **Settings → Environments → rel
 
 ## Releases
 
-A release publishes one of the two packages. **The same number means the same behavior in both languages.** Only the way pre-releases are written differs, because PyPI and npm want it so:
+A release publishes both packages, or only one of them. **The same number means the same behavior in both languages.** Only the way pre-releases are written differs, because PyPI and npm want it so:
 
 | | Python | TypeScript | Tags |
 |---|---|---|---|
 | Pre-release | `0.1.0a1` | `0.1.0-alpha.1` | `python-v0.1.0a1`, `js-v0.1.0-alpha.1` |
 | Release | `0.1.0` | `0.1.0` | `python-v0.1.0`, `js-v0.1.0` |
 
-If a change is only for one language, release only that package. The other one leaves that number out, so `0.1.0a4` can come right after `0.1.0a2`.
+If a change is only for one language, release only that package, with `-f package=python` or `-f package=typescript`. The other one leaves that number out, so `0.1.0a4` can come right after `0.1.0a2`.
 
 1. For Python, change the version in `python/pyproject.toml`, and run `uv lock` there. For TypeScript, run `npm version --no-git-tag-version 0.1.0-alpha.2` in `js/`.
 2. Run `python3 scripts/models.py`, so that the integration tests use the newest models. If a new one causes trouble that can wait, put the old one back in `scripts/models.json` for this release.
 3. Add what changed to [`CHANGELOG.md`](CHANGELOG.md). In `docs/`, run `npm run new-version 0.1` with the minor version, which [freezes the docs](docs/README.md#versions) for this release. Commit all of this, and merge.
-4. Start [`release.yml`](.github/workflows/release.yml) with `publish`. It checks that CI has passed for that commit, runs the integration tests, and then publishes:
+4. Start [`release.yml`](.github/workflows/release.yml) with `publish`. It checks that CI has passed for that commit, runs the integration tests, and then publishes both. If a test or a build of one package fails, neither goes out:
 
    ```bash
-   gh workflow run release.yml -f package=python -f publish=true
+   gh workflow run release.yml -f publish=true
    ```
 
-5. Tag the commit, such as `python-v0.1.0a1`. The tag is only for people, and starts nothing. It can't be moved or deleted later.
+5. Check on PyPI and npm that the new versions are there. If only one is, run the failed job of the same run again. Then tag the commit for each package that is out, such as `python-v0.1.0a1` and `js-v0.1.0-alpha.1`. A tag is only for people, and starts nothing. It can't be moved or deleted later.
 6. Publish the docs: `gh workflow run docs.yml`.
 
 Without `publish`, it only runs the integration tests. With it, **somebody has to approve** on the page of the run before anything is published. The top of `release.yml` says what has to be set up once.
