@@ -77,6 +77,7 @@ cd js && op run --env-file ../.env -- npm run test:integration
 
 ## Pull requests
 
+- **The title starts with what kind of change it is:** `chore:`, `fix:`, `bug:`, `improvement:` or `feature:`, such as `fix: Keep the last word after a stop`. It becomes the commit on `main`.
 - **A fix comes with a test** that fails without it.
 - **Both languages behave the same.** If one can't, [`limitations.mdx`](docs/content/limitations.mdx) says why.
 - **Texts that the model reads, marks and message ids stay as they are.** They are saved in people's databases, so a change breaks old conversations.
@@ -84,10 +85,9 @@ cd js && op run --env-file ../.env -- npm run test:integration
 
 [`docs/design.md`](docs/design.md) explains why the packages are built the way they are.
 
-[`ci.yml`](.github/workflows/ci.yml) runs everything that is free, also for forks. The check `ok` has to pass.
+[`ci.yml`](.github/workflows/ci.yml) runs everything that is free, also for forks. To merge, the checks `ok` and `title` have to pass, the branch has to be up to date with `main`, and all comments have to be resolved. Each pull request becomes one commit.
 
-Copilot doesn't review by itself, because each review costs money, also in public repositories. To get one, add Copilot as a reviewer. GitHub
-estimates $0.25 for a "Lite" review and $1.50 for a "Balanced" one, and whoever asks needs a paid Copilot plan.
+Copilot can review a pull request, too.
 [`copilot-instructions.md`](.github/copilot-instructions.md) says what it looks for, and
 [`copilot-setup-steps.yml`](.github/workflows/copilot-setup-steps.yml) installs what it needs to run the tests.
 
@@ -96,13 +96,13 @@ estimates $0.25 for a "Lite" review and $1.50 for a "Balanced" one, and whoever 
 This is done already. It's here for somebody with admin rights who has to do it again:
 
 ```bash
-# Pull requests and the check `ok` are required on `main`. The tags of releases stay where they are
+# The rules above for `main`. The tags of releases stay where they are
 gh api repos/{owner}/{repo}/rulesets --input .github/rulesets/main.json
 gh api repos/{owner}/{repo}/rulesets --input .github/rulesets/releases.json
 # Only actions that are pinned to a commit
 gh api -X PUT repos/{owner}/{repo}/actions/permissions -F enabled=true -f allowed_actions=all -F sha_pinning_required=true
-# Each pull request becomes one commit
-gh api -X PATCH repos/{owner}/{repo} -F allow_merge_commit=false -F allow_rebase_merge=false -F delete_branch_on_merge=true
+# Each pull request becomes one commit, with its title
+gh api -X PATCH repos/{owner}/{repo} -F allow_merge_commit=false -F allow_rebase_merge=false -F delete_branch_on_merge=true -f squash_merge_commit_title=PR_TITLE -f squash_merge_commit_message=COMMIT_MESSAGES
 ```
 
 GitHub only offers the rest for public repositories. If the visibility changes, check the last one again: GitHub then applies the settings of the organization, which can turn it off.
