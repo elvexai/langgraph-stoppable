@@ -9,7 +9,7 @@ Two packages that stop a LangGraph run at any moment, so that the next message w
 | `docs/content/` | The docs site, for users of both |
 | `docs/versioned_docs/` | The docs of released versions. Don't change them with the code. `docs/README.md` says how they are made |
 | `docs/examples/` | The code on the docs pages. The tests of both packages run it, so change it here and not in a page |
-| `demo/` | The same agent with and without the package. The pictures in the readme and the docs are taken from it |
+| `demo/` | The same agent, stopped with and without the package. The pictures in the readme and the docs are taken from it |
 | `docs/design.md` | Why it's built this way. Read it before you change how stops, repairs or approvals work |
 
 ## Commands

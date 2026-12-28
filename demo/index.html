@@ -4,15 +4,24 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>langgraph-stoppable demo</title>
 <style>
-  :root { --ink: #1c2024; --soft: #6b737c; --line: #dfe3e6; --good: #18794e; --bad: #c62a2f; }
+  :root { --ink: #1c2024; --soft: #6b737c; --line: #dfe3e6; --good: #18794e; --bad: #c62a2f; --busy: #ad5700;
+    --ours: #5b5bd6; --ours-soft: #f0f0ff; }
   * { box-sizing: border-box; margin: 0; }
   body { height: 100dvh; display: flex; flex-direction: column; gap: 14px; padding: 16px; background: #eef0f2;
     color: var(--ink); font: 20px/1.4 system-ui, sans-serif; }
-  main { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  main { flex: 1; min-height: 0; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 14px; }
   section { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: #fff;
     border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
-  h2 { padding: 12px 18px; border-bottom: 1px solid var(--line); font-size: 20px; }
-  h2 code { float: right; color: var(--soft); font: 16px/1.75 ui-monospace, monospace; }
+  section[hidden] { display: none; }
+  #stoppable { border-color: var(--ours); box-shadow: 0 0 0 2px var(--ours), 0 6px 22px #5b5bd638; }
+  header { padding: 12px 18px; border-bottom: 1px solid var(--line); }
+  #stoppable header { background: var(--ours-soft); border-color: #cfcff7; }
+  h2 { font-size: 20px; }
+  #stoppable h2 { color: #4343b5; }
+  header code { color: var(--soft); font: 16px/1.5 ui-monospace, monospace; }
+  header ul { margin-top: 8px; padding: 0; list-style: none; font-size: 17px; font-weight: 600; }
+  .yes { color: var(--good); }
+  .no { color: var(--bad); }
   .chat { flex: 1; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
   .chat > * { overflow-wrap: anywhere; }
   .user { align-self: flex-end; max-width: 90%; padding: 8px 14px; border-radius: 14px; background: #e3eefa; }
@@ -21,8 +30,9 @@
   .call { display: flex; justify-content: space-between; gap: 12px; padding: 8px 12px; font-size: 18px;
     border: 1px solid var(--line); border-radius: 8px; }
   .call span:last-child { color: var(--soft); text-align: right; }
+  .call.cut span:last-child { color: var(--busy); font-weight: 600; }
   .call.done span:last-child { color: var(--good); }
-  .call.lost span:last-child { color: var(--bad); }
+  .call.lost span:last-child, .call.late span:last-child { color: var(--bad); }
   .stopped-here { display: flex; align-items: center; gap: 12px; margin: 6px 0; }
   .stopped-here::before, .stopped-here::after { content: ""; flex: 1; border-top: 2px solid var(--ink); }
   .stopped-here span { padding: 4px 14px; border-radius: 99px; background: var(--ink); color: #fff;
@@ -39,7 +49,7 @@
   nav a { color: var(--soft); }
   nav a[aria-current] { color: var(--ink); font-weight: 600; text-decoration: none; }
   footer { color: var(--soft); font-size: 15px; text-align: center; }
-  @media (max-width: 640px) { main { grid-template: 1fr 1fr / 1fr; } }
+  @media (max-width: 640px) { main { grid-auto-flow: row; grid-auto-rows: 1fr; grid-auto-columns: auto; } }
 </style>
 <nav>
   <a href="?example=writing">Stop while it writes</a>
@@ -47,29 +57,57 @@
   <a href="?example=approval">Write instead of approving</a>
 </nav>
 <main>
-  <section id="plain"><h2>Plain LangGraph <code>task.cancel()</code></h2><div class="chat"></div></section>
-  <section id="stoppable"><h2>With langgraph-stoppable <code>astop()</code></h2><div class="chat"></div></section>
+  <section id="cancel">
+    <header>
+      <h2>Cancel the run</h2>
+      <code>task.cancel()</code>
+      <ul><li class="yes">✓ Stops right away</li><li class="no">✗ Loses what was done</li></ul>
+    </header>
+    <div class="chat"></div>
+  </section>
+  <section id="control">
+    <header>
+      <h2>LangGraph's RunControl</h2>
+      <code>request_drain()</code>
+      <ul><li class="no">✗ Doesn't stop right away</li><li class="yes">✓ Keeps what was done</li></ul>
+    </header>
+    <div class="chat"></div>
+  </section>
+  <section id="stoppable">
+    <header>
+      <h2>langgraph-stoppable</h2>
+      <code>astop()</code>
+      <ul><li class="yes">✓ Stops right away</li><li class="yes">✓ Keeps what was done</li></ul>
+    </header>
+    <div class="chat"></div>
+  </section>
 </main>
 <form>
   <input aria-label="Message" autocomplete="off" autofocus>
   <button>Send</button>
 </form>
-<footer>The model is ABOUT_THE_MODEL. The tools don't send or book anything. The agents, the stops and what is saved are real.</footer>
+<footer>The model is ABOUT_THE_MODEL. The tools don't book anything. The agents, the stops and what is saved are real.</footer>
 <script>
   const threadId = crypto.randomUUID();
   const form = document.querySelector("form");
   const [input, button] = form.elements;
   const examples = {
     writing: "Plan me a weekend in Lisbon.",
-    tools: "Email the plan to Ana and Sam.",
+    tools: "Book flights for Ana and Sam.",
     approval: "Book a table for Saturday night.",
   };
   const example = new URLSearchParams(location.search).get("example") ?? "writing";
   input.value = examples[example] ?? "";
   document.querySelector(`nav a[href="?example=${example}"]`)?.setAttribute("aria-current", "page");
-  // Nothing is stopped in that one
-  if (example === "approval") for (const code of document.querySelectorAll("h2 code")) code.remove();
-  const sides = ["plain", "stoppable"].map((name) => ({ name, box: document.getElementById(name), runId: null, calls: new Map() }));
+  let names = ["cancel", "control", "stoppable"];
+  if (example === "approval") {
+    // Nothing is stopped in that one, so the first two would be the same
+    names = ["cancel", "stoppable"];
+    document.getElementById("control").hidden = true;
+    document.querySelector("#cancel h2").textContent = "Plain LangGraph";
+    for (const element of document.querySelectorAll("header code, header ul")) element.remove();
+  }
+  const sides = names.map((name) => ({ name, box: document.getElementById(name), runId: null, calls: new Map() }));
 
   function add(side, kind, content) {
     const chat = side.box.querySelector(".chat");
@@ -81,7 +119,16 @@
     return element;
   }
 
-  function setCall(call, state, text) {
+  function addCall(side, name) {
+    const element = add(side, "call", "");
+    element.append(document.createElement("span"), document.createElement("span"));
+    element.firstChild.textContent = name;
+    return element;
+  }
+
+  function setCall(side, call, state, text) {
+    // What happens after the stop goes below it. Above it, the tool stays as it was when you stopped
+    if (side.stopped) call.element = addCall(side, call.element.firstChild.textContent);
     call.state = state;
     call.element.className = `call ${state}`;
     call.element.lastChild.textContent = text;
@@ -89,16 +136,16 @@
 
   function draw(side, event) {
     if (event.type === "call" && !side.calls.has(event.id)) {
-      const element = add(side, "call", "");
-      element.append(document.createElement("span"), document.createElement("span"));
-      element.firstChild.textContent = event.text;
-      side.calls.set(event.id, { element });
-      setCall(side.calls.get(event.id), "working", "working…");
+      const call = { element: addCall(side, event.text) };
+      side.calls.set(event.id, call);
+      setCall(side, call, "working", "booking…");
     } else if (event.type === "result") {
       const call = side.calls.get(event.id);
-      if (!event.stopped) setCall(call, "done", `✓ ${event.text}`);
-      else if (call.state === "waiting") setCall(call, "stopped", "not approved");
-      else if (call.state === "working") setCall(call, "stopped", "stopped, may have gone out");
+      if (call.state === "waiting") setCall(side, call, "stopped", "not approved");
+      else if (call.state !== "working") return; // the page already shows what became of it
+      else if (event.stopped) setCall(side, call, "stopped", "stopped, may be booked");
+      else if (side.stopped) setCall(side, call, "late", "✗ booked anyway");
+      else setCall(side, call, "done", `✓ ${event.text}`);
     } else if (event.type === "error") {
       add(side, "label lost", `✗ ${event.text}`);
     }
@@ -108,7 +155,8 @@
     const runId = (side.runId = crypto.randomUUID());
     side.stopped = false;
     add(side, "user", message);
-    const reply = add(side, "text", "");
+    let reply = add(side, "text", "");
+    side.late = null;
     const response = await fetch(`/${side.name}/threads/${threadId}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -120,7 +168,11 @@
       rest = lines.pop();
       for (const line of lines) {
         const event = JSON.parse(line);
-        if (event.type === "text") reply.textContent += event.text;
+        if (event.type === "text") {
+          // RunControl lets the model write to the end, so what comes after the stop goes below it
+          if (side.name === "control" && side.stopped) reply = side.late ??= add(side, "text", "");
+          reply.textContent += event.text;
+        }
         else draw(side, event);
       }
       reply.parentElement.scrollTop = reply.parentElement.scrollHeight;
@@ -138,14 +190,23 @@
     const waiting = saved.at(-1)?.type === "waiting";
     const results = new Set(saved.filter((event) => event.type === "result").map((event) => event.id));
     for (const [id, call] of side.calls) {
-      if (results.has(id)) continue;
-      if (waiting) setCall(call, "waiting", "waiting for your OK");
-      else setCall(call, "lost", call.state === "done" ? "✗ result lost" : "✗ no result");
+      if (results.has(id) || call.state === "lost") continue;
+      if (waiting) setCall(side, call, "waiting", "waiting for your OK");
+      else if (call.state === "done" && side.line) {
+        // LangGraph only drops this result with the next message, but it's the stop that lost it
+        call.element = addCall(side, call.element.firstChild.textContent);
+        side.line.after(call.element);
+        call.element.classList.add("lost");
+        call.element.lastChild.textContent = "✗ result lost";
+        call.state = "lost";
+      } else setCall(side, call, "lost", "✗ no result");
     }
 
     if (!side.stopped) return;
     const last = saved.at(-1);
-    if (last?.type === "text") {
+    if (side.name === "control") {
+      if (side.late) reply.after(add(side, "label lost", "✗ Kept writing to the end"));
+    } else if (last?.type === "text") {
       reply.textContent = last.text;
       reply.after(add(side, "label", "✓ Saved up to here"));
     } else if (last?.type === "user") {
@@ -165,9 +226,15 @@
     if (running.length) {
       for (const side of running.filter((side) => !side.stopped)) {
         side.stopped = true;
+        for (const { state, element } of side.calls.values()) {
+          if (state !== "working") continue;
+          element.classList.add("cut");
+          element.lastChild.textContent = "still booking…";
+        }
         const line = document.createElement("span");
         line.textContent = "■ You stopped it here";
-        add(side, "stopped-here", "").append(line);
+        side.line = add(side, "stopped-here", "");
+        side.line.append(line);
         fetch(`/${side.name}/threads/${threadId}/runs/${side.runId}/stop`, { method: "POST" });
       }
       return;
