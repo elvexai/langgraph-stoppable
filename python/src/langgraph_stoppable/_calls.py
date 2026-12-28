@@ -30,8 +30,19 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
 from ._log import Field, log
-from ._messages import DEFAULT_NOTICES, Call, StopNotices, arepair, calls_of, repair, stand_in
-from ._shared import ANY_CALL, RESUME_MAP, UNSURE, asave_start, save_start
+from ._messages import (
+    ASKED,
+    DEFAULT_NOTICES,
+    GIVEN_ELSEWHERE,
+    Call,
+    StopNotices,
+    arepair,
+    calls_of,
+    interrupt_id,
+    repair,
+    stand_in,
+)
+from ._shared import ANY_CALL, RESUME_MAP, UNSURE, asave_mark, asave_start, save_mark, save_start
 from ._stop import Level, Stop, current_stop, missing_note, stopped
 
 ResultT = TypeVar("ResultT")
@@ -392,7 +403,13 @@ def tool_call(
             return stand_in(_call_of(request), "unfinished", notices)
         if request.tool_call["name"] in never_rerun:
             save_start()
-        return handler(request)
+        if id := _resumed_elsewhere():
+            save_mark(GIVEN_ELSEWHERE, id)
+        try:
+            return handler(request)
+        except GraphInterrupt:
+            save_mark(ASKED, _own_interrupt())
+            raise
     call = _call_of(request)
     if stop.stopped:
         stop._shared.record()
@@ -415,8 +432,10 @@ def tool_call(
                 raise stop._shared.unsaved  # after a crash, nobody would know that this had started
             if call.name in never_rerun and not stop._shared.saves:
                 save_start()
-                if stop.stopped:
-                    return _not_started(stop, call, notices)
+            if id := _resumed_elsewhere():
+                save_mark(GIVEN_ELSEWHERE, id)
+            if stop.stopped:  # while it saved that
+                return _not_started(stop, call, notices)
             stop._asked.discard(call.id)  # from here on, it may have had an effect. Also if somebody tries it again
             _log_start(stop, call)
             future = _in_thread(stop, work)
@@ -425,6 +444,7 @@ def tool_call(
     finally:
         stop._leave(level)
     if _asks(future) and not stop.stopped:
+        save_mark(ASKED, _own_interrupt())
         # LangGraph shows the interrupt once the tools beside this one are done. Until then a stop still counts.
         time.sleep(0.01)  # they may only be starting
         stop._until(lambda: _calm(stop, level))
@@ -465,7 +485,13 @@ async def atool_call(
             return stand_in(_call_of(request), "unfinished", notices)
         if request.tool_call["name"] in never_rerun:
             await asave_start()
-        return await handler(request)
+        if id := _resumed_elsewhere():
+            await asave_mark(GIVEN_ELSEWHERE, id)
+        try:
+            return await handler(request)
+        except GraphInterrupt:
+            await asave_mark(ASKED, _own_interrupt())
+            raise
     call = _call_of(request)
     if stop.stopped:
         await stop._shared.arecord()
@@ -489,14 +515,17 @@ async def atool_call(
                 raise stop._shared.unsaved  # after a crash, nobody would know that this had started
             if call.name in never_rerun and not stop._shared.saves:
                 await asave_start()
-                if stop.stopped:
-                    return _not_started(stop, call, notices)
+            if id := _resumed_elsewhere():
+                await asave_mark(GIVEN_ELSEWHERE, id)
+            if stop.stopped:  # while it saved that
+                return _not_started(stop, call, notices)
             stop._asked.discard(call.id)  # as in `tool_call`
             _log_start(stop, call)
             task = await _until_stopped(stop, work(), stop_timeout, cancel=not in_thread)
     finally:
         stop._leave(level)
     if _asks(task) and not stop.stopped:
+        await asave_mark(ASKED, _own_interrupt())
         # As in `tool_call`. In small steps, so that the others get their turns even if the event loop was blocked.
         # Not until all have started: other middleware can answer a call by itself, and that one never does.
         for _ in range(10):
@@ -573,6 +602,20 @@ def _may_have_run(stop: Stop | None, request: ToolCallRequest, never_rerun: Coll
     task = str(configurable.get("checkpoint_ns", ""))
     # A subagent goes on where it was, or starts again. If it does, its model asks for new calls
     return any(task == one or (task.startswith(f"{one}|") and not is_new) for one in unsure)
+
+
+def _own_interrupt() -> str:
+    """The id that the first interrupt of this tool has, or would have."""
+    return interrupt_id(ensure_config().get("configurable", {}).get("checkpoint_ns", ""))
+
+
+def _resumed_elsewhere() -> str | None:
+    """The interrupt of this tool, if the run resumes it with LangGraph's own `Command(resume={id: value})`."""
+    values = ensure_config().get("configurable", {}).get(RESUME_MAP)
+    if not values or isinstance(values, Resume):
+        return None
+    id = _own_interrupt()
+    return id if id in values else None
 
 
 class Resume(dict[str, Any]):

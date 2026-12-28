@@ -20,12 +20,12 @@ from langgraph.checkpoint.base import BaseCheckpointSaver, PendingWrite
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.pregel import Pregel
-from langgraph.types import Command, Interrupt, PregelTask, StateSnapshot
+from langgraph.types import Command, PregelTask, StateSnapshot
 
 from . import _shared
 from ._calls import Resume
 from ._log import fields, log
-from ._messages import calls_of
+from ._messages import GIVEN, RESUME, SENDS, calls_of, interrupt_id
 from ._shared import ANY_CALL, UNSURE, WAS_STOPPED, BlockingRuns, Run, Runs, now, stop_here
 
 JsonValue: TypeAlias = "str | int | float | bool | list[JsonValue] | dict[str, JsonValue] | None"
@@ -33,10 +33,7 @@ Graph: TypeAlias = CompiledStateGraph[Any, Any, Any, Any]
 InterruptId = NewType("InterruptId", str)
 ResumeValues: TypeAlias = "Mapping[InterruptId, JsonValue] | Mapping[str, JsonValue]"
 
-_GIVEN = "__stoppable_resume__"  # LangGraph ignores saved writes of tasks that it doesn't know
-_RESUME = "__resume__"
 _PUSH = "__pregel_push"  # the start of the path of a task that somebody started with `Send`
-_SENDS = "__pregel_tasks"  # where the checkpoint has what was sent
 _POLL = 0.1  # how often `astop(wait=...)` looks whether the run has ended
 
 
@@ -260,11 +257,11 @@ class _Awaiting:
         return (saved.pending_writes or []) if saved else []
 
     async def save(self, config: RunnableConfig, given: _Given) -> None:
-        await self.saver.aput_writes(config, [(_GIVEN, given)], f"{_GIVEN}{given['id']}")
+        await self.saver.aput_writes(config, [(GIVEN, given)], f"{GIVEN}{given['id']}")
 
     async def sends(self, config: RunnableConfig) -> Sequence[Any]:
         saved = await self.saver.aget_tuple(config)
-        return (saved.checkpoint["channel_values"].get(_SENDS) or []) if saved else []
+        return (saved.checkpoint["channel_values"].get(SENDS) or []) if saved else []
 
 
 class _Blocking(_Awaiting):
@@ -284,11 +281,11 @@ class _Blocking(_Awaiting):
         return (saved.pending_writes or []) if saved else []
 
     async def save(self, config: RunnableConfig, given: _Given) -> None:
-        self.saver.put_writes(config, [(_GIVEN, given)], f"{_GIVEN}{given['id']}")
+        self.saver.put_writes(config, [(GIVEN, given)], f"{GIVEN}{given['id']}")
 
     async def sends(self, config: RunnableConfig) -> Sequence[Any]:
         saved = self.saver.get_tuple(config)
-        return (saved.checkpoint["channel_values"].get(_SENDS) or []) if saved else []
+        return (saved.checkpoint["channel_values"].get(SENDS) or []) if saved else []
 
 
 def _thread_of(config: RunnableConfig) -> str:
@@ -384,7 +381,7 @@ async def _resume(io: _Awaiting, values: ResumeValues, config: RunnableConfig, a
     by = uuid.uuid4().hex
     for id, value in sorted(values.items()):
         await io.save(_where(state), {"id": id, "value": value, "by": by})
-        saved = [w for _, channel, w in await io.writes(_where(state)) if channel == _GIVEN and w["id"] == id]
+        saved = [w for _, channel, w in await io.writes(_where(state)) if channel == GIVEN and w["id"] == id]
         if not saved or saved[0]["by"] != by:
             log.debug("Decision refused, because another one was first", extra=about)
             raise NotWaiting({id})
@@ -465,7 +462,7 @@ async def _given(io: _Awaiting, state: StateSnapshot) -> dict[str, JsonValue]:
         return {}
     given: dict[str, JsonValue] = {}
     for _, channel, value in await io.writes(_where(state)):
-        if channel == _GIVEN:
+        if channel == GIVEN:
             given[value["id"]] = value["value"]
     return given
 
@@ -480,10 +477,10 @@ async def _lost(io: _Awaiting, state: StateSnapshot, given: dict[str, JsonValue]
         if lost.keys().isdisjoint(i.id for i in task.interrupts):
             continue
         writes = await io.writes(snapshot.config)
-        if any(task_id == task.id and channel == _RESUME for task_id, channel, _ in writes):
+        if any(task_id == task.id and channel == RESUME for task_id, channel, _ in writes):
             namespace = snapshot.config["configurable"].get("checkpoint_ns", "")
             path = f"{namespace}|{task.name}:{task.id}" if namespace else f"{task.name}:{task.id}"
-            lost.pop(Interrupt.from_ns(None, path).id, None)  # the first interrupt of this task
+            lost.pop(interrupt_id(path), None)  # the first interrupt of this task
     return lost
 
 

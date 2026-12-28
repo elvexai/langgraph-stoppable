@@ -237,5 +237,5 @@ test("real results under another key", async () => {
   }
   const { chat } = (await graph.getState(CONFIG)).values as typeof State.State;
   const real = chat.filter((m) => m instanceof ToolMessage).map((m) => m.text);
-  expect(real).toEqual(["the real result", DEFAULT_NOTICES.unfinished]);
+  expect(real).toEqual(["the real result", DEFAULT_NOTICES.waiting]);
 });
