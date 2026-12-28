@@ -30,8 +30,19 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
 from ._log import Field, log
-from ._messages import DEFAULT_NOTICES, Call, StopNotices, arepair, calls_of, interrupt_id, repair, stand_in
-from ._shared import ANY_CALL, RESUME_MAP, UNSURE, asave_resumed, asave_start, save_resumed, save_start
+from ._messages import (
+    ASKED,
+    DEFAULT_NOTICES,
+    GIVEN_ELSEWHERE,
+    Call,
+    StopNotices,
+    arepair,
+    calls_of,
+    interrupt_id,
+    repair,
+    stand_in,
+)
+from ._shared import ANY_CALL, RESUME_MAP, UNSURE, asave_mark, asave_start, save_mark, save_start
 from ._stop import Level, Stop, current_stop, missing_note, stopped
 
 ResultT = TypeVar("ResultT")
@@ -393,8 +404,12 @@ def tool_call(
         if request.tool_call["name"] in never_rerun:
             save_start()
         if id := _resumed_elsewhere():
-            save_resumed(id)
-        return handler(request)
+            save_mark(GIVEN_ELSEWHERE, id)
+        try:
+            return handler(request)
+        except GraphInterrupt:
+            save_mark(ASKED, _own_interrupt())
+            raise
     call = _call_of(request)
     if stop.stopped:
         stop._shared.record()
@@ -418,7 +433,7 @@ def tool_call(
             if call.name in never_rerun and not stop._shared.saves:
                 save_start()
             if id := _resumed_elsewhere():
-                save_resumed(id)
+                save_mark(GIVEN_ELSEWHERE, id)
             if stop.stopped:  # while it saved that
                 return _not_started(stop, call, notices)
             stop._asked.discard(call.id)  # from here on, it may have had an effect. Also if somebody tries it again
@@ -429,6 +444,7 @@ def tool_call(
     finally:
         stop._leave(level)
     if _asks(future) and not stop.stopped:
+        save_mark(ASKED, _own_interrupt())
         # LangGraph shows the interrupt once the tools beside this one are done. Until then a stop still counts.
         time.sleep(0.01)  # they may only be starting
         stop._until(lambda: _calm(stop, level))
@@ -470,8 +486,12 @@ async def atool_call(
         if request.tool_call["name"] in never_rerun:
             await asave_start()
         if id := _resumed_elsewhere():
-            await asave_resumed(id)
-        return await handler(request)
+            await asave_mark(GIVEN_ELSEWHERE, id)
+        try:
+            return await handler(request)
+        except GraphInterrupt:
+            await asave_mark(ASKED, _own_interrupt())
+            raise
     call = _call_of(request)
     if stop.stopped:
         await stop._shared.arecord()
@@ -496,7 +516,7 @@ async def atool_call(
             if call.name in never_rerun and not stop._shared.saves:
                 await asave_start()
             if id := _resumed_elsewhere():
-                await asave_resumed(id)
+                await asave_mark(GIVEN_ELSEWHERE, id)
             if stop.stopped:  # while it saved that
                 return _not_started(stop, call, notices)
             stop._asked.discard(call.id)  # as in `tool_call`
@@ -505,6 +525,7 @@ async def atool_call(
     finally:
         stop._leave(level)
     if _asks(task) and not stop.stopped:
+        await asave_mark(ASKED, _own_interrupt())
         # As in `tool_call`. In small steps, so that the others get their turns even if the event loop was blocked.
         # Not until all have started: other middleware can answer a call by itself, and that one never does.
         for _ in range(10):
@@ -583,13 +604,17 @@ def _may_have_run(stop: Stop | None, request: ToolCallRequest, never_rerun: Coll
     return any(task == one or (task.startswith(f"{one}|") and not is_new) for one in unsure)
 
 
+def _own_interrupt() -> str:
+    """The id that the first interrupt of this tool has, or would have."""
+    return interrupt_id(ensure_config().get("configurable", {}).get("checkpoint_ns", ""))
+
+
 def _resumed_elsewhere() -> str | None:
     """The interrupt of this tool, if the run resumes it with LangGraph's own `Command(resume={id: value})`."""
-    config = ensure_config().get("configurable", {})
-    values = config.get(RESUME_MAP)
+    values = ensure_config().get("configurable", {}).get(RESUME_MAP)
     if not values or isinstance(values, Resume):
         return None
-    id = interrupt_id(config.get("checkpoint_ns", ""))
+    id = _own_interrupt()
     return id if id in values else None
 
 

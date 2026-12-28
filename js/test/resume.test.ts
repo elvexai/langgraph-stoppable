@@ -139,7 +139,9 @@ describe("a new message", () => {
 
   // It may have paid, so "it was waiting for approval" would make the model pay again
   describe.each([true, false])("after a crash of an approved tool, with a Stop: %s", (stop) => {
-    test.each(["resume", "by id", "plain"])("%s", async (how) => {
+    const all = ["sync", "async"].flatMap((d) => ["resume", "by id", "plain"].map((how) => [how, d]));
+    all.push(["resume", "exit"]); // LangGraph itself forgets what it was given with "exit" if the run dies
+    test.each(all)("%s, %s", async (how, durability) => {
       const saver = new Mortal();
       const { graph } = bank(["a"], { saver, crash: ["a"] });
       const id = (await ask(graph))["pay a?"]!;
@@ -147,7 +149,8 @@ describe("a new message", () => {
         how === "resume"
           ? await resume(graph, { [id]: "yes" }, CONFIG)
           : new Command({ resume: how === "plain" ? "yes" : { [id]: "yes" } });
-      await expect(graph.invoke(command, { ...CONFIG, ...(stop && { control: new Stop() }) })).rejects.toThrow("crash");
+      const config = { ...CONFIG, durability, ...(stop && { control: new Stop() }) } as RunnableConfig;
+      await expect(graph.invoke(command, config)).rejects.toThrow("crash");
       saver.dead = false;
       expect(await afterANewMessage(graph)).toEqual(["unfinished"]);
     });
@@ -194,6 +197,40 @@ describe("a new message", () => {
       expect(await afterANewMessage(graph)).toEqual(["unfinished"]);
     },
   );
+
+  // Without this package's wrapper. LangGraph.js saves by itself that somebody approved a tool
+  test.each([true, false])("after a tool that nobody watched was approved, and crashed: %s", async (crashes) => {
+    const saver = new Mortal();
+    const work = () => {
+      interrupt("pay?");
+      saver.dead = true;
+      throw new Error("crash");
+    };
+    const model = new Scripted({ turns: [ai("", tc("pay")), ai("fine")] });
+    const graph = new StateGraph(MessagesAnnotation)
+      .addNode("llm", async ({ messages }) => ({
+        messages: await reply((m, c) => model.invoke(m, c), messages, { checkpointer: saver }),
+      }))
+      .addNode("work", work)
+      .addEdge(START, "llm")
+      .addConditionalEdges(
+        "llm",
+        ({ messages }) => {
+          const calls = (messages.at(-1) as AIMessage).tool_calls ?? [];
+          return calls.length ? calls.map((call) => new Send("work", call)) : END;
+        },
+        ["work", END],
+      )
+      .compile({ checkpointer: saver }) as unknown as Runs;
+    await graph.invoke(say(), CONFIG);
+    const [question] = await openInterrupts(graph, CONFIG);
+    if (crashes) {
+      const yes = new Command({ resume: { [question!.id]: "yes" } });
+      await expect(graph.invoke(yes, CONFIG)).rejects.toThrow("crash");
+      saver.dead = false;
+    }
+    expect(await afterANewMessage(graph)).toEqual([crashes ? "unfinished" : "waiting"]);
+  });
 
   test("after a tool of a shared task asked like middleware", async () => {
     const paid: string[] = [];

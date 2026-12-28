@@ -274,7 +274,7 @@ async def test_real_results_under_another_key():
     graph = graph.compile(checkpointer=saver)
     for text in ("go", "never mind"):
         state = await graph.ainvoke({"chat": [HumanMessage(text)]}, CONFIG, control=Stop())
-    assert [m.text for m in state["chat"] if m.type == "tool"] == ["the real result", StopNotices().waiting]
+    assert [m.text for m in state["chat"] if m.type == "tool"] == ["the real result", StopNotices().unfinished]
 
 
 def test_repair_outside_a_graph():

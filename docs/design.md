@@ -115,7 +115,9 @@ Only the visible text is saved, as a plain string with its streamed id. That was
 
 A subagent in the tool may have done something before it asked, and a node beside the tools says nothing about them. In these and all other cases, the model reads that the tool may or may not have taken effect.
 
-`aresume` saves each decision first, so that shows after a crash. LangGraph for Python doesn't save `Command(resume={id: value})` before the tool ends. So `atool_call` saves the id of the tool's own interrupt before it runs a tool that was resumed like that.
+A decision has to leave a trace, or a tool that worked and crashed would look as if it had waited. `aresume` saves each one first. LangGraph saves a plain `Command`, too, except for `Command(resume={id: value})` in Python. So there, `atool_call` saves the id of the tool's own interrupt before it runs a tool that was resumed like that. It also saves that it was there when the tool asked. Without that, nobody would have saved the decision, so the tool doesn't count as waiting.
+
+With `durability="exit"`, LangGraph forgets a plain `Command` if the run dies, and shows the interrupt as open again. Only `aresume` leaves a trace then.
 
 "Not run" needs proof. A run only knows about its own calls, so it never says that about a call from an earlier run.
 

@@ -1,6 +1,7 @@
 """Resuming after an interrupt, one situation at a time."""
 
 import asyncio
+import itertools
 import uuid
 from typing import Annotated, TypedDict
 
@@ -31,7 +32,7 @@ from langgraph_stoppable import (
     mark_of,
 )
 from langgraph_stoppable._shared import UNSURE
-from langgraph_stoppable.middleware import StoppableMiddleware
+from langgraph_stoppable.middleware import RepairMiddleware, StoppableMiddleware
 from savers import POSTGRES, database
 from world import own_graph
 
@@ -274,9 +275,13 @@ async def test_a_new_message_while_middleware_waits():
     assert await after_a_new_message(graph) == ["waiting", "unfinished", "waiting"]
 
 
-@pytest.mark.parametrize("how", ["aresume", "by id", "plain"])
 @pytest.mark.parametrize("stop", [True, False])
-async def test_a_new_message_after_a_crash_of_an_approved_tool(how, stop):
+@pytest.mark.parametrize(
+    ("how", "durability"),
+    # With "exit", LangGraph itself forgets what it was given if the run dies
+    [("aresume", "exit"), *itertools.product(["aresume", "by id", "plain"], ["sync", "async"])],
+)
+async def test_a_new_message_after_a_crash_of_an_approved_tool(how, stop, durability):
     """It may have paid, so "it was waiting for approval" would make the model pay again."""
     saver = Mortal()
     graph = bank([], saver, "a", crash=["a"])
@@ -284,7 +289,7 @@ async def test_a_new_message_after_a_crash_of_an_approved_tool(how, stop):
     yes = {"by id": Command(resume={id: "yes"}), "plain": Command(resume="yes")}
     with pytest.raises(Crash):
         command = await aresume(graph, {id: "yes"}, CONFIG) if how == "aresume" else yes[how]
-        await graph.ainvoke(command, CONFIG, **({"control": Stop()} if stop else {}))
+        await graph.ainvoke(command, CONFIG, durability=durability, **({"control": Stop()} if stop else {}))
     saver.dead = False
     assert await after_a_new_message(graph) == ["unfinished"]
 
@@ -354,6 +359,45 @@ async def test_a_new_message_after_an_interrupt_that_only_looks_like_one_of_midd
     model = Scripted(turns=[ai("", tc("pay")), ai("fine")], seen=[])
     graph = own_graph("own toolnode", model, [pay], InMemorySaver(), 5)
     await graph.ainvoke({"messages": [HumanMessage("hi")]}, CONFIG)
+    assert await after_a_new_message(graph) == ["unfinished"]
+
+
+@pytest.mark.parametrize("crashes", [True, False])
+@pytest.mark.parametrize("shape", ["repair only", "own node"])
+async def test_a_new_message_after_a_tool_that_nobody_watched_was_approved(shape, crashes):
+    """LangGraph doesn't save that somebody approved it, and neither does this package. So it's never sure."""
+    saver = Mortal()
+
+    @tool
+    async def pay() -> str:
+        "p"
+        interrupt("pay?")
+        saver.dead = True
+        raise Crash
+
+    model = Scripted(turns=[ai("", tc("pay")), ai("fine")], seen=[])
+    if shape == "repair only":
+        graph = create_agent(model, [pay], middleware=[RepairMiddleware(saver)], checkpointer=saver)
+    else:
+
+        async def llm(state):
+            return {"messages": await areply(model.ainvoke, state["messages"], saver=saver)}
+
+        async def work(call):
+            return {"messages": [await pay.ainvoke(call)]}
+
+        def each(state):
+            return [Send("work", c) for c in state["messages"][-1].tool_calls] or END
+
+        graph = StateGraph(MessagesState).add_node("llm", llm).add_node("work", work).add_edge(START, "llm")
+        graph.add_conditional_edges("llm", each, ["work", END]).add_edge("work", "llm")
+        graph = graph.compile(checkpointer=saver)
+    await graph.ainvoke({"messages": [HumanMessage("hi")]}, CONFIG)
+    [question] = await aopen_interrupts(graph, CONFIG)
+    if crashes:
+        with pytest.raises(Crash):
+            await graph.ainvoke(Command(resume={question.id: "yes"}), CONFIG)
+        saver.dead = False
     assert await after_a_new_message(graph) == ["unfinished"]
 
 

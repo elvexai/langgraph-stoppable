@@ -22,7 +22,6 @@ from langchain_core.runnables.config import ensure_config
 from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointMetadata, CheckpointTuple, empty_checkpoint
 
 from ._log import Field, fields, log
-from ._messages import GIVEN_ELSEWHERE
 
 if TYPE_CHECKING:
     from ._stop import Stop
@@ -249,25 +248,24 @@ async def _save_start(kind: type[Runs]) -> None:
     await runs.write(_id_after(last.id if last else None), 0, working=False, step=step)
 
 
-def save_resumed(id: str) -> None:
-    """For a tool in a run that was resumed without `resume`, which would have saved that.
-
-    LangGraph only saves it when the tool ends. If the server dies before that, the interrupt would look open, and
+def save_mark(mark: str, id: str) -> None:
+    """Notes something about an interrupt, for `repair`. LangGraph for Python doesn't save that somebody resumed it
+    with `Command(resume={id: value})` until the tool ends. If the server dies before that, it would look open, and
     the model would read that the tool never did anything.
     """
-    now(_save_resumed(BlockingRuns, id))
+    now(_save_mark(BlockingRuns, mark, id))
 
 
-async def asave_resumed(id: str) -> None:
-    """`save_resumed` for async code."""
-    await _save_resumed(Runs, id)
+async def asave_mark(mark: str, id: str) -> None:
+    """`save_mark` for async code."""
+    await _save_mark(Runs, mark, id)
 
 
-async def _save_resumed(kind: type[Runs], id: str) -> None:
+async def _save_mark(kind: type[Runs], mark: str, id: str) -> None:
     if (place := _place(kind)) is None or place[1] is None:
         return
     runs, step = place
-    await runs._put_writes(runs._config(step, ""), GIVEN_ELSEWHERE, id, f"{GIVEN_ELSEWHERE}{id}")
+    await runs._put_writes(runs._config(step, ""), mark, id, f"{mark}{id}")
 
 
 class Shared:

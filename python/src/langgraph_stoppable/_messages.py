@@ -43,6 +43,7 @@ _LOOK_BACK = 50
 # LangGraph ignores saved writes of tasks that it doesn't know
 GIVEN = "__stoppable_resume__"  # a value that `resume` saved
 GIVEN_ELSEWHERE = "__stoppable_resumed__"  # the id of an interrupt that was resumed without `resume`
+ASKED = "__stoppable_asked__"  # the id of an interrupt of a tool that `tool_call` runs, which saves the one above
 SENDS = "__pregel_tasks"  # where the checkpoint has what was sent
 INTERRUPT = "__interrupt__"
 RESUME = "__resume__"
@@ -329,11 +330,10 @@ class _Saved:
         # of a node beside them. Nor of a subagent, which may have done something before it asked
         after = {c.removeprefix(_NEXT) for c in checkpoint["channel_versions"] if c.startswith(_NEXT)}
         nodes = {s.node for s in sends} - after if started else {n for n in after if n.endswith(_MIDDLEWARE)}
-        still = [
-            its
-            for task, its in asked.items()
-            if task not in went_on and {i.id for i in its} <= {interrupt_id(f"{n}:{task}") for n in nodes} - given
-        ]
+        own = {interrupt_id(f"{node}:{task}") for node in nodes for task in asked}
+        if started:  # without `tool_call`, nobody would have saved that a tool was resumed
+            own &= {value for _, channel, value in writes if channel == ASKED}
+        still = [its for task, its in asked.items() if task not in went_on and {i.id for i in its} <= own - given]
         if started:
             # Nothing says which task has which call. So each has to have one, and everything that is left has to wait
             left = started - self.found.keys()
