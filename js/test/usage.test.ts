@@ -17,7 +17,7 @@ test("counts replies, also those that were cut off", async () => {
   const entries = readFileSync(file, "utf8").trim().split("\n");
   expect(entries.map((line) => JSON.parse(line))).toEqual([
     { provider: "a", model: "b", started: 1 },
-    { provider: "a", model: "b", ended: 1, input: 1, output: 1 },
+    { provider: "a", model: "b", ended: 1, input: 1, cached: 0, output: 1 },
     { provider: "a", model: "b", started: 1 },
   ]);
 });

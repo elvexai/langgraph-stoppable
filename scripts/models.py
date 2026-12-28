@@ -39,10 +39,14 @@ def newest(models: dict, effort: str) -> dict:
         m
         for m in fits
         if not m["id"].endswith("-latest")
-        if not ((v := variant.fullmatch(m["id"])) and families.get(v[1]) == m.get("family"))
+        if not ((v := variant.fullmatch(m["id"])) and m.get("family") and families.get(v[1]) == m["family"])
     ]
     best = max(fits, key=lambda m: (m["release_date"], m["cost"]["output"], m["id"]))
-    return {"model": best["id"], "released": best["release_date"], **{k: best["cost"][k] for k in ("input", "output")}}
+    return {
+        "model": best["id"],
+        "released": best["release_date"],
+        **{k: best["cost"][k] for k in ("input", "output", "cache_read")},
+    }
 
 
 def main() -> None:

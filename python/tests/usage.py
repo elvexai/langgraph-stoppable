@@ -28,4 +28,5 @@ class Usage(BaseCallbackHandler):
         reply = response.generations[0][0]
         if isinstance(reply, ChatGeneration) and isinstance(reply.message, AIMessage):
             if used := reply.message.usage_metadata:
-                self._note(ended=1, input=used["input_tokens"], output=used["output_tokens"])
+                cached = used.get("input_token_details", {}).get("cache_read", 0)
+                self._note(ended=1, input=used["input_tokens"], cached=cached, output=used["output_tokens"])

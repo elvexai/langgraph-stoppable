@@ -26,7 +26,11 @@ def report(file: Path) -> str:
     for (provider, model), n in sorted(used.items()):
         cost = None
         if price := PRICES.get(model):
-            cost = (n["input"] * price["input"] + n["output"] * price["output"]) / 1_000_000
+            cost = (
+                (n["input"] - n["cached"]) * price["input"]
+                + n["cached"] * price["cache_read"]
+                + n["output"] * price["output"]
+            ) / 1_000_000
             total += cost
         unknown |= cost is None
         shown = "?" if cost is None else f"${cost:.4f}"

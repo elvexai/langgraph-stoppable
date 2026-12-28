@@ -35,7 +35,9 @@ export class Usage extends BaseCallbackHandler {
     const message = (output.generations[0]?.[0] as ChatGeneration | undefined)?.message;
     if (!AIMessage.isInstance(message) && !AIMessageChunk.isInstance(message)) return;
     const used = message.usage_metadata;
-    if (used) this.#note({ ended: 1, input: used.input_tokens, output: used.output_tokens });
+    if (!used) return;
+    const cached = used.input_token_details?.cache_read ?? 0;
+    this.#note({ ended: 1, input: used.input_tokens, cached, output: used.output_tokens });
   }
 }
 

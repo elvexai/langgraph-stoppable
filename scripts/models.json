@@ -3,24 +3,28 @@
     "model": "claude-sonnet-5-6",
     "released": "2026-12-21",
     "input": 2,
-    "output": 10
+    "output": 10,
+    "cache_read": 0.1
   },
   "openai": {
     "model": "gpt-6.2-sol",
     "released": "2026-11-17",
     "input": 2,
-    "output": 10
+    "output": 10,
+    "cache_read": 0.1
   },
   "openai-completions": {
     "model": "gpt-6.1-terra",
     "released": "2026-10-26",
     "input": 1,
-    "output": 5
+    "output": 5,
+    "cache_read": 0.05
   },
   "gemini": {
     "model": "gemini-helium",
     "released": "2026-12-18",
     "input": 1.5,
-    "output": 7.5
+    "output": 7.5,
+    "cache_read": 0.075
   }
 }
