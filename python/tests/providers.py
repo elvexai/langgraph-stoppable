@@ -48,7 +48,7 @@ def anthropic(n, tools):
         call = {"type": "tool_use", "id": f"toolu_{name}", "name": name, "input": {}}
         yield from block(i, call, *arguments(*ARG_PARTS))
     end = {"stop_reason": "tool_use" if tools else "end_turn", "stop_sequence": None}
-    yield event("message_delta", delta=end, usage={"output_tokens": 9})
+    yield event("message_delta", delta=end, usage={"input_tokens": 10, "output_tokens": 9})
     yield event("message_stop")
 
 

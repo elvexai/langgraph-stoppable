@@ -14,6 +14,7 @@ export default defineConfig({
   test: {
     include: ["test/**/*.test.ts"],
     testTimeout: 10_000,
+    globalSetup: "test/usage.ts",
     reporters: ["default", ["junit", { outputFile: "junit.xml" }]], // how long each test took, for scripts/slowest.py
   },
 });

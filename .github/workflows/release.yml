@@ -5,7 +5,7 @@
 #
 # It does this:
 #   1. checks that ci.yml has passed for this commit
-#   2. runs the integration tests, which call the real providers (at most about $0.60). With "publish", it also builds the
+#   2. runs the integration tests, which call the real providers (at most about $2.50). With "publish", it also builds the
 #      package at the same time
 #   3. with "publish": publishes the version that is in the code
 #
@@ -73,6 +73,9 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      - name: What it cost
+        if: ${{ !cancelled() && hashFiles('python/usage.jsonl') != '' }}
+        run: python3 ../scripts/costs.py usage.jsonl >> "$GITHUB_STEP_SUMMARY"
 
   integration-typescript:
     if: inputs.package == 'typescript'
@@ -96,6 +99,9 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      - name: What it cost
+        if: ${{ !cancelled() && hashFiles('js/usage.jsonl') != '' }}
+        run: python3 ../scripts/costs.py usage.jsonl >> "$GITHUB_STEP_SUMMARY"
 
   # Built in a job that can't publish, so that nothing from a build can use the right to publish
   build-python:

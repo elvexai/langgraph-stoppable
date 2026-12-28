@@ -15,6 +15,16 @@ env:
   STOPPABLE_CONVERSATIONS: 8
   STOPPABLE_SEED: ${{ github.run_number }}
 jobs:
+  # Fails if a lab has a newer model than the integration tests use, or another price. They cost money, so they don't run here
+  models:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/models.py --check
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 30

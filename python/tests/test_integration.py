@@ -1,15 +1,17 @@
 """The real providers. They must accept the conversation after a stop at the moments that matter.
 
-    uv run --env-file ../.env pytest -m integration -n 5     # costs money: at most about $0.60 a run
+    uv run --env-file ../.env pytest -m integration -n 5     # costs money: at most about $2.50 a run
 
 The keys are in .env.sample. A provider without a key is skipped, but fails in CI. Without `-m integration`, only a
 fake model runs, which tests the scenarios themselves.
 """
 
 import asyncio
+import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 from langchain.agents import create_agent
@@ -22,40 +24,51 @@ from langgraph.types import interrupt
 from fakes import Scripted, ai, problem, tc
 from langgraph_stoppable import Stop, aopen_interrupts, aresume, mark_of
 from langgraph_stoppable.middleware import StoppableMiddleware
+from usage import Usage
 
 CONFIG = {"configurable": {"thread_id": "1"}, "recursion_limit": 12}
 LIMIT = 3000  # tokens per reply, so that a run can't get expensive
+MODELS = json.loads((Path(__file__).parents[2] / "scripts/models.json").read_text())  # see scripts/models.py
+
+
+def named(provider: str) -> str:
+    """The model for one of the providers below."""
+    lab = provider.partition("-")[0]
+    return os.environ.get(f"STOPPABLE_{lab.upper()}_MODEL") or MODELS.get(provider, MODELS[lab])["model"]
 
 
 def anthropic():
     from langchain_anthropic import ChatAnthropic
 
-    model = os.environ.get("STOPPABLE_ANTHROPIC_MODEL", "claude-haiku-5-5")
-    return ChatAnthropic(model=model, max_tokens=LIMIT, thinking={"type": "adaptive"})
+    return ChatAnthropic(model=named("anthropic"), max_tokens=LIMIT, thinking={"type": "adaptive"})
 
 
-def openai(**options):
+def openai(provider="openai", **options):
     from langchain_openai import ChatOpenAI
 
-    return ChatOpenAI(model=os.environ.get("STOPPABLE_OPENAI_MODEL", "gpt-6-luna"), max_tokens=LIMIT, **options)
+    return ChatOpenAI(model=named(provider), max_tokens=LIMIT, **options)
 
 
 def gemini():
     from langchain_google_genai import ChatGoogleGenerativeAI
 
-    model = os.environ.get("STOPPABLE_GEMINI_MODEL", "gemini-4-hydrogen")
+    model = named("gemini")
     return ChatGoogleGenerativeAI(
         model=model, max_tokens=LIMIT, include_thoughts=True, thinking_level="low", api_key=os.environ["GEMINI_API_KEY"]
     )
 
 
+OLD = {"use_responses_api": False, "reasoning_effort": "none"}
 THINKS = {"use_responses_api": True, "reasoning": {"effort": "low", "summary": "auto"}}
 NOT_STORED = {**THINKS, "store": False, "include": ["reasoning.encrypted_content"]}
 PROVIDERS: dict[str, tuple[str, Callable[[], BaseChatModel]]] = {
     "anthropic": ("ANTHROPIC_API_KEY", anthropic),
     "openai-responses": ("OPENAI_API_KEY", lambda: openai(**THINKS)),
     "openai-not-stored": ("OPENAI_API_KEY", lambda: openai(**NOT_STORED)),
-    "openai-completions": ("OPENAI_API_KEY", lambda: openai(use_responses_api=False, reasoning_effort="none")),
+    "openai-completions": (
+        "OPENAI_API_KEY",
+        lambda: openai("openai-completions", **OLD),
+    ),
     "gemini": ("GEMINI_API_KEY", gemini),
 }
 
@@ -121,6 +134,9 @@ ALL = [pytest.param(None, id="fake"), *models()]
 
 def build(make, *turns: AIMessage):
     model = make() if make else Scripted(turns=[*turns, ai("yes")], seen=[], delay=0.001)
+    if make:
+        provider = next(name for name, (_, its) in PROVIDERS.items() if its is make)
+        model.callbacks = [Usage(provider, named(provider))]
     saver = InMemorySaver()
     return create_agent(model, [look, delete, pay], middleware=[StoppableMiddleware(saver)], checkpointer=saver)
 

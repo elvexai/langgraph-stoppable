@@ -59,7 +59,7 @@ If `test_contracts.py` or `contracts.test.ts` fails after an upgrade, LangGraph 
 ## The integration tests
 
 They stop real models of Anthropic, OpenAI and Gemini, and check that each accepts the conversation afterwards. **They cost money**, at most
-about $0.60 for each language. So they never run by themselves, also when you have keys in your shell. CI runs them only for a release.
+about $2.50 for each language if every reply gets as long as it can, and usually far less. So they never run by themselves, also when you have keys in your shell. CI runs them only for a release.
 
 ```bash
 cp .env.sample .env     # then fill in your keys. A provider without a key is skipped
@@ -74,6 +74,19 @@ If your `.env` has 1Password references instead of keys, let `op` put them in:
 cd python && op run --env-file ../.env -- uv run pytest -m integration -n 5
 cd js && op run --env-file ../.env -- npm run test:integration
 ```
+
+At the end, they show how many tokens they used and what that cost. On GitHub, it's on the page of the run. Replies that were cut off are not in
+it, because then the providers don't say what they used.
+
+**The models** are in [`scripts/models.json`](scripts/models.json): from each lab the newest one that costs at most $10 for a million output tokens.
+The weekly run fails when there is a newer one. Then run this, and the integration tests:
+
+```bash
+python3 scripts/models.py
+```
+
+Models and prices come from [models.dev](https://models.dev). To try another model once, set `STOPPABLE_ANTHROPIC_MODEL`,
+`STOPPABLE_OPENAI_MODEL` or `STOPPABLE_GEMINI_MODEL`.
 
 ## Pull requests
 
