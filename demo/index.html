@@ -128,7 +128,8 @@
 
   function setCall(side, call, state, text) {
     // What happens after the stop goes below it. Above it, the tool stays as it was when you stopped
-    if (side.stopped) call.element = addCall(side, call.element.firstChild.textContent);
+    const above = side.stopped && call.element.compareDocumentPosition(side.line) & Node.DOCUMENT_POSITION_FOLLOWING;
+    if (above) call.element = addCall(side, call.element.firstChild.textContent);
     call.state = state;
     call.element.className = `call ${state}`;
     call.element.lastChild.textContent = text;
