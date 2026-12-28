@@ -328,6 +328,128 @@ Text that was on the screen and not saved yet, and what a subgraph did in that t
 
 <Py>Don't use `durability="exit"` with deepagents in a sync graph. In rare cases, LangGraph then loses results of tools that had finished when a run fails, also without this package.</Py>
 
+## Count tokens and costs
+
+Most providers only say at the end of a reply how many tokens it used. **After a stop, that end never comes.** So the numbers of that reply are missing: the saved message has no `usage_metadata`, and tools that add up tokens don't count it. You may still have to pay for it. Replies that were complete before the stop have their numbers, if your provider sends any.
+
+There is no way to get the exact numbers in your app. If a rough number is enough, for example to see who uses a lot, guess while the reply is written:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from typing import Any
+from uuid import UUID
+
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, LLMResult
+from langgraph.graph.state import CompiledStateGraph
+
+from langgraph_stoppable import Stop
+
+class TokenCount(BaseCallbackHandler):
+    """Guesses while a reply is written. Then the numbers of the provider replace the guess, if it gives any."""
+
+    run_inline = True  # so that no text is missing when the run stops
+
+    def __init__(self) -> None:
+        self.input: dict[UUID, float] = {}  # for each model call
+        self.output: dict[UUID, float] = {}
+
+    def on_chat_model_start(
+        self, serialized: dict[str, Any], messages: list[list[BaseMessage]], *, run_id: UUID, **kwargs: Any
+    ) -> None:
+        self.input[run_id] = count_tokens_approximately(messages[0])
+        self.output[run_id] = 0
+
+    def on_llm_new_token(self, token: Any, *, chunk: Any = None, run_id: UUID, **kwargs: Any) -> None:
+        if isinstance(chunk, ChatGenerationChunk):
+            self.output[run_id] += len(chunk.message.text) / 4  # a token has about 4 characters in English
+
+    def on_llm_end(self, response: LLMResult, *, run_id: UUID, **kwargs: Any) -> None:
+        reply = response.generations[0][0]
+        if not isinstance(reply, ChatGeneration) or not isinstance(reply.message, AIMessage):
+            return
+        if usage := reply.message.usage_metadata:
+            self.input[run_id] = usage["input_tokens"]
+            self.output[run_id] = usage["output_tokens"]
+        else:
+            self.output[run_id] = len(reply.message.text) / 4  # it may have come in one piece
+
+
+async def send(agent: CompiledStateGraph, thread_id: str, text: str, control: Stop) -> tuple[int, int]:
+    """Gives the input and output tokens of this run, also if it was stopped."""
+    count = TokenCount()
+    async for _ in agent.astream(
+        {"messages": [("user", text)]},
+        {"configurable": {"thread_id": thread_id}, "callbacks": [count]},
+        control=control,
+        stream_mode="messages",
+    ):
+        ...  # show it on the page
+    return round(sum(count.input.values())), round(sum(count.output.values()))
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { BaseCallbackHandler } from "@langchain/core/callbacks/base";
+import type { AIMessage, BaseMessage } from "@langchain/core/messages";
+import type { ChatGeneration, LLMResult } from "@langchain/core/outputs";
+import { countTokensApproximately, type ReactAgent } from "langchain";
+import type { Stop } from "langgraph-stoppable";
+
+/** Guesses while a reply is written. Then the numbers of the provider replace the guess, if it gives any. */
+class TokenCount extends BaseCallbackHandler {
+  name = "token_count";
+  override awaitHandlers = true;
+  readonly calls = new Map<string, { input: number; output: number }>(); // for each model call
+
+  override handleChatModelStart(_model: unknown, messages: BaseMessage[][], runId: string) {
+    this.calls.set(runId, { input: countTokensApproximately(messages[0] ?? []), output: 0 });
+  }
+
+  override handleLLMNewToken(text: string, _index: unknown, runId: string) {
+    const call = this.calls.get(runId);
+    if (call) call.output += text.length / 4; // a token has about 4 characters in English
+  }
+
+  override handleLLMEnd(result: LLMResult, runId: string) {
+    const reply = result.generations[0]?.[0] as ChatGeneration | undefined;
+    const message = reply?.message as AIMessage | undefined;
+    const usage = message?.usage_metadata;
+    const call = this.calls.get(runId);
+    if (usage) this.calls.set(runId, { input: usage.input_tokens, output: usage.output_tokens });
+    else if (call && message) call.output = message.text.length / 4; // it may have come in one piece
+  }
+}
+
+/** Gives the input and output tokens of this run, also if it was stopped. */
+export async function send(agent: ReactAgent, threadId: string, text: string, control: Stop) {
+  const count = new TokenCount();
+  const options = {
+    configurable: { thread_id: threadId },
+    callbacks: [count],
+    control,
+    streamMode: "messages" as const,
+  };
+  for await (const _ of await agent.stream({ messages: [{ role: "user", content: text }] }, options)) {
+    // show it on the page
+  }
+  const calls = [...count.calls.values()];
+  const sum = (kind: "input" | "output") => Math.round(calls.reduce((all, call) => all + call[kind], 0));
+  return { input: sum("input"), output: sum("output") };
+}
+```
+
+</TabItem>
+</Tabs>
+
+**The guess can be far too low.** It doesn't know about the descriptions of your tools, about images, or about what the model thought before it wrote. The example also only gives it at the end of a run. So don't use it for a limit that nobody may go over. For exact costs, use the reports of your provider.
+
 ## When you shut down a server
 
 Before a deploy, the model or tool that works should finish, and another server should do the rest. <Py>[`Stop`](../reference/python.md#stop)</Py><Ts>[`Stop`](../reference/typescript/index.md#stop-1)</Ts> has LangGraph's <Py>`request_drain()`</Py><Ts>`requestDrain()`</Ts> for that:

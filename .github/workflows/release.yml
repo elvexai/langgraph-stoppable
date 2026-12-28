@@ -1,13 +1,14 @@
-# Tests one package like a user would get it, and publishes it if you ask for that. It only starts by hand:
+# Tests the packages like a user would get them, and publishes them if you ask for that. It only starts by hand:
 #
-#   gh workflow run release.yml -f package=python                    only the integration tests
-#   gh workflow run release.yml -f package=python -f publish=true    also publishes, only from "main"
+#   gh workflow run release.yml                                      only the integration tests, of both packages
+#   gh workflow run release.yml -f publish=true                      also publishes both, only from "main"
+#   gh workflow run release.yml -f package=python -f publish=true    only one of them
 #
 # It does this:
 #   1. checks that ci.yml has passed for this commit
-#   2. runs the integration tests, which call the real providers (at most about $2.50). With "publish", it also builds the
+#   2. runs the integration tests, which call the real providers (at most about $2.50 for each language). With "publish", it also builds the
 #      package at the same time
-#   3. with "publish": publishes the version that is in the code
+#   3. with "publish": publishes the version that is in the code. If a test or a build of one failed, neither goes out
 #
 # A tag starts nothing. Before anything is published, somebody has to approve it on the page of the run.
 #
@@ -24,8 +25,8 @@ on:
       package:
         description: Which package
         type: choice
-        options: [python, typescript]
-        required: true
+        options: [both, python, typescript]
+        default: both
       publish:
         description: Publish it after the tests
         type: boolean
@@ -54,7 +55,7 @@ jobs:
           fi
 
   integration-python:
-    if: inputs.package == 'python'
+    if: inputs.package != 'typescript'
     needs: ready
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -78,7 +79,7 @@ jobs:
         run: python3 ../scripts/costs.py usage.jsonl >> "$GITHUB_STEP_SUMMARY"
 
   integration-typescript:
-    if: inputs.package == 'typescript'
+    if: inputs.package != 'python'
     needs: ready
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -105,7 +106,7 @@ jobs:
 
   # Built in a job that can't publish, so that nothing from a build can use the right to publish
   build-python:
-    if: inputs.publish && inputs.package == 'python'
+    if: inputs.publish && inputs.package != 'typescript'
     needs: ready
     runs-on: ubuntu-latest
     steps:
@@ -134,7 +135,7 @@ jobs:
       - run: uv run --isolated --no-project --with dist/*.whl python -c "import langgraph_stoppable.middleware"
 
   build-typescript:
-    if: inputs.publish && inputs.package == 'typescript'
+    if: inputs.publish && inputs.package != 'python'
     needs: ready
     runs-on: ubuntu-latest
     defaults:
@@ -155,8 +156,11 @@ jobs:
           path: js/*.tgz
           if-no-files-found: error
 
+  # Both wait for everything, so that one approval is enough, and a failed test or build of one package keeps the other one back.
+  # The jobs of a package that wasn't asked for are skipped, which is no failure
   publish-python:
-    needs: [integration-python, build-python, check-python]
+    if: ${{ !failure() && !cancelled() && inputs.publish && inputs.package != 'typescript' }}
+    needs: [integration-python, integration-typescript, build-python, check-python, build-typescript]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -170,7 +174,8 @@ jobs:
       - run: uv publish --trusted-publishing always
 
   publish-typescript:
-    needs: [integration-typescript, build-typescript]
+    if: ${{ !failure() && !cancelled() && inputs.publish && inputs.package != 'python' }}
+    needs: [integration-python, integration-typescript, build-python, check-python, build-typescript]
     runs-on: ubuntu-latest
     environment: release
     permissions:
