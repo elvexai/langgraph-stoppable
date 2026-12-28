@@ -1,4 +1,4 @@
-# Publishes docs/ to GitHub Pages. Runs only when started by hand. The site is public, also while the repository is private.
+# Publishes docs/ to GitHub Pages. Runs only when started by hand.
 # To publish on every merge, add: push: {branches: [main]}
 name: docs
 on:

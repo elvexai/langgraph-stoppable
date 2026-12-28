@@ -4,12 +4,15 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }
+    commit-message: { prefix: "chore" } # title.yml wants it
     groups: { all: { patterns: ["*"] } }
   - package-ecosystem: uv
     directory: /python
     schedule: { interval: monthly }
+    commit-message: { prefix: "chore" } # title.yml wants it
     groups: { all: { patterns: ["*"] } }
   - package-ecosystem: npm
     directories: [/js, /docs]
     schedule: { interval: monthly }
+    commit-message: { prefix: "chore" } # title.yml wants it
     groups: { all: { patterns: ["*"] } }

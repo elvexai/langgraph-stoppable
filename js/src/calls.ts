@@ -78,7 +78,7 @@ class Listener extends BaseCallbackHandler {
   }
 
   override handleLLMNewToken(
-    _token: string,
+    token: string,
     _index: NewTokenIndices,
     runId: string,
     _parentRunId?: string,
@@ -86,14 +86,15 @@ class Listener extends BaseCallbackHandler {
     fields?: { chunk?: unknown },
   ): void {
     const message = (fields?.chunk as ChatGenerationChunk | undefined)?.message;
-    if (!message || this.#hidden.has(runId)) return;
+    if (this.#hidden.has(runId)) return;
     if (runId !== this.#run) {
       this.#run = runId;
       this.#id = undefined;
       this.#text = "";
     }
-    this.#id ??= message.id;
-    this.#text += message.text;
+    this.#id ??= message?.id;
+    // Some models, such as Google's Interactions API, only tell the text. LangGraph shows that, too
+    this.#text += message ? message.text : token;
   }
 
   /** Only the text. Half a thought has no signature, half a call no arguments, and half a reply no id that the
