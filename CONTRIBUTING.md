@@ -93,7 +93,7 @@ estimates $0.25 for a "Lite" review and $1.50 for a "Balanced" one, and whoever 
 
 ### Set up once
 
-For somebody with admin rights, while the repository is still private:
+This is done already. It's here for somebody with admin rights who has to do it again:
 
 ```bash
 # Pull requests and the check `ok` are required on `main`. The tags of releases stay where they are
@@ -105,7 +105,7 @@ gh api -X PUT repos/{owner}/{repo}/actions/permissions -F enabled=true -f allowe
 gh api -X PATCH repos/{owner}/{repo} -F allow_merge_commit=false -F allow_rebase_merge=false -F delete_branch_on_merge=true
 ```
 
-GitHub only offers the rest for public repositories. So do this right after it becomes public, and before the first release:
+GitHub only offers the rest for public repositories. If the visibility changes, check the last one again: GitHub then applies the settings of the organization, which can turn it off.
 
 ```bash
 # SECURITY.md needs this
@@ -140,7 +140,7 @@ If a change is only for one language, release only that package. The other one l
 4. Tag the commit, such as `python-v0.1.0a1`. The tag is only for people, and starts nothing. It can't be moved or deleted later.
 5. Publish the docs: `gh workflow run docs.yml`.
 
-Without `publish`, it only runs the integration tests. **Nobody has to approve a release while the repository is private**, because GitHub's Team plan only offers that for public ones. The top of `release.yml` says what has to be set up once.
+Without `publish`, it only runs the integration tests. With it, **somebody has to approve** on the page of the run before anything is published. The top of `release.yml` says what has to be set up once.
 
 ### The first npm release
 
