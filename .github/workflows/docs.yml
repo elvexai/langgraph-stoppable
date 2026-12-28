@@ -1,7 +1,9 @@
-# Publishes docs/ to GitHub Pages. Runs only when started by hand.
-# To publish on every merge, add: push: {branches: [main]}
+# Publishes docs/ to GitHub Pages after every merge to main. It can also be started by hand.
+# No filter on paths, because the reference is made from the code of both packages
 name: docs
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read

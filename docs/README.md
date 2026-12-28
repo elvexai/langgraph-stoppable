@@ -46,7 +46,9 @@ in a released version, change its page in `versioned_docs/` too. Pictures in `st
 
 ## Publishing
 
-[`docs.yml`](../.github/workflows/docs.yml) puts the site on GitHub Pages. It only runs when you start it, so nothing is public until then.
+[`docs.yml`](../.github/workflows/docs.yml) puts the site on GitHub Pages after every merge to `main`. That updates `/next`. The pages of a
+release only change if a merge changes `versioned_docs/`.
+
 Turn Pages on once, which needs admin rights:
 
 ```bash
@@ -54,4 +56,4 @@ gh api -X POST repos/{owner}/{repo}/pages -f build_type=workflow
 gh workflow run docs.yml
 ```
 
-To publish on every merge, add `push: {branches: [main]}` to its triggers. The address and the GitHub links come from the repository.
+The address and the GitHub links come from the repository.
