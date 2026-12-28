@@ -19,6 +19,7 @@ build/
 coverage/
 coverage.xml
 junit.xml
+usage.jsonl
 .vitest/
 
 # Secrets and computers
