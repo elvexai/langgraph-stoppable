@@ -50,28 +50,38 @@ const openai = (options: ChatOpenAIFields) =>
   });
 const THINKS: ChatOpenAIFields = { useResponsesApi: true, reasoning: { effort: "low", summary: "auto" } };
 
-const PROVIDERS: Record<string, [key: string, make: () => BaseChatModel]> = {
+// Gets the callbacks right away: ChatOpenAI forgets later ones when it gets tools
+type Make = (callbacks: Usage[]) => BaseChatModel;
+const PROVIDERS: Record<string, [key: string, make: Make]> = {
   anthropic: [
     "ANTHROPIC_API_KEY",
-    () =>
+    (callbacks) =>
       new ChatAnthropic({
+        callbacks,
         model: named("anthropic"),
         maxTokens: LIMIT,
         thinking: { type: "adaptive" },
         apiKey: env.ANTHROPIC_API_KEY ?? "none",
       }),
   ],
-  "openai-responses": ["OPENAI_API_KEY", () => openai(THINKS)],
+  "openai-responses": ["OPENAI_API_KEY", (callbacks) => openai({ ...THINKS, callbacks })],
   // doesn't store the replies, and asks for the encrypted thoughts instead
-  "openai-not-stored": ["OPENAI_API_KEY", () => openai({ ...THINKS, zdrEnabled: true })],
+  "openai-not-stored": ["OPENAI_API_KEY", (callbacks) => openai({ ...THINKS, zdrEnabled: true, callbacks })],
   "openai-completions": [
     "OPENAI_API_KEY",
-    () => openai({ model: named("openai-completions"), useResponsesApi: false, reasoning: { effort: "none" } }),
+    (callbacks) =>
+      openai({
+        model: named("openai-completions"),
+        useResponsesApi: false,
+        reasoning: { effort: "none" },
+        callbacks,
+      }),
   ],
   gemini: [
     "GEMINI_API_KEY",
-    () =>
+    (callbacks) =>
       new ChatGoogle({
+        callbacks,
         model: named("gemini"),
         maxOutputTokens: LIMIT,
         thinkingLevel: "LOW", // the adapter ignores `thinkingConfig`
@@ -137,9 +147,8 @@ const MOMENTS: Record<string, Moment> = {
   },
 };
 
-function build(name: string, make: (() => BaseChatModel) | undefined, ...turns: Turn[]): Runs {
-  const model = make ? make() : new Scripted({ turns: [...turns, ai("yes")], delay: 1 });
-  if (make) model.callbacks = [new Usage(name, named(name))];
+function build(name: string, make: Make | undefined, ...turns: Turn[]): Runs {
+  const model = make ? make([new Usage(name, named(name))]) : new Scripted({ turns: [...turns, ai("yes")], delay: 1 });
   const checkpointer = new MemorySaver();
   const middleware = [stoppableMiddleware({ checkpointer })];
   return createAgent({ model, tools: [look, remove, pay], middleware, checkpointer }) as unknown as Runs;
@@ -169,13 +178,15 @@ async function goesOn(graph: Runs, name: string): Promise<BaseMessage[]> {
   return before;
 }
 
-test.each(Object.entries(PROVIDERS))("%s: the client can be made", (_, [, make]) => {
-  expect(make().bindTools?.([look, remove, pay])).toBeDefined();
+test.each(Object.entries(PROVIDERS))("%s: the client can be made, and its tokens are counted", (name, [, make]) => {
+  const usage = new Usage(name, named(name));
+  const bound = make([usage]).bindTools?.([look, remove, pay]) as { bound?: BaseChatModel } & BaseChatModel;
+  expect((bound.bound ?? bound).callbacks).toContain(usage);
 });
 
-const all: [string, (() => BaseChatModel) | undefined, boolean][] = [
+const all: [string, Make | undefined, boolean][] = [
   ["fake", undefined, false],
-  ...Object.entries(PROVIDERS).map(([name, [key, make]]): [string, () => BaseChatModel, boolean] => [
+  ...Object.entries(PROVIDERS).map(([name, [key, make]]): [string, Make, boolean] => [
     name,
     make,
     !INTEGRATION || !(env[key] || env.CI),
