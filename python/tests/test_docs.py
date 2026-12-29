@@ -24,7 +24,7 @@ from langgraph.types import interrupt
 from fakes import Scripted, ai, problem, tc
 from helpers import CONFIG, until
 from langgraph_stoppable import Stop, ThreadBusy, aopen_interrupts, aresume, astop, current_stop, mark_of, stopped
-from langgraph_stoppable.middleware import StoppableMiddleware, deepagents_middleware
+from langgraph_stoppable.middleware import RepairMiddleware, StoppableMiddleware, deepagents_middleware
 from test_providers import CASES, Server
 
 sys.path.append(str(Path(__file__).parent.parent.parent / "docs"))
@@ -36,6 +36,7 @@ from examples import (
     custom_graph,
     emails,
     queueing,
+    repair,
     shutdown,
     subagents,
     sync,
@@ -708,6 +709,68 @@ async def test_files_of_a_stopped_subagent(on_disk, tmp_path):
     await stop_when(graph, lambda: len(small.seen) > 1)
     assert not (await graph.aget_state(CONFIG)).values.get("files")
     assert (tmp_path / "a.txt").exists() == on_disk
+
+
+@tool
+async def broken() -> str:
+    """Look something up."""
+    raise RuntimeError("401 Unauthorized")
+
+
+@pytest.mark.parametrize("already_broken", [True, False])
+@pytest.mark.parametrize("build", [repair.build, lambda model, tools, saver: repair.build_graph(model, saver)])
+async def test_repairs_a_thread(build, already_broken):
+    saver = InMemorySaver()
+    model = Scripted(turns=[ai("", tc("broken")), ai("fine"), ai("fine")], seen=[])
+    plain = create_agent(model, [broken], checkpointer=saver)
+    with pytest.raises(RuntimeError, match="401"):
+        await plain.ainvoke({"messages": [("user", "hi")]}, CONFIG)
+    if already_broken:  # somebody has tried again since
+        await plain.ainvoke({"messages": [("user", "hello?")]}, CONFIG)
+        assert problem(model.seen[-1])
+    await build(model, [broken], saver).ainvoke({"messages": [("user", "again")]}, CONFIG)
+    messages = (await plain.aget_state(CONFIG)).values["messages"]
+    assert not problem(model.seen[-1]) and not problem(messages)
+    assert messages[2].text == "Stopped before it finished. It may or may not have taken effect."
+
+
+async def test_the_error_of_a_tool_still_reaches_the_app():
+    graph = repair.build(Scripted(turns=[ai("", tc("broken"))], seen=[]), [broken], InMemorySaver())
+    with pytest.raises(RuntimeError, match="401"):
+        await graph.ainvoke({"messages": [("user", "hi")]}, CONFIG)
+
+
+@pytest.mark.parametrize("middleware, mark", [(RepairMiddleware, "unfinished"), (StoppableMiddleware, "waiting")])
+async def test_who_knows_that_a_tool_only_waited(middleware, mark):
+    """The guide on repairs says so."""
+
+    @tool
+    async def ask() -> str:
+        """Ask."""
+        return interrupt("Sure?")
+
+    saver = InMemorySaver()
+    model = Scripted(turns=[ai("", tc("ask")), ai("fine")], seen=[])
+    graph = create_agent(model, [ask], middleware=[middleware(saver)], checkpointer=saver)
+    await graph.ainvoke({"messages": [("user", "hi")]}, CONFIG)
+    await graph.ainvoke({"messages": [("user", "something else")]}, CONFIG)
+    assert mark_of(model.seen[-1][2]) == mark
+
+
+async def test_gives_errors_to_the_model():
+    @tool
+    async def ask() -> str:
+        """Ask."""
+        return interrupt("Sure?")
+
+    saver = InMemorySaver()
+    model = Scripted(turns=[ai("", tc("broken")), ai("", tc("ask")), ai("done")], seen=[])
+    middleware = [repair.return_errors, StoppableMiddleware(saver)]
+    graph = create_agent(model, [broken, ask], middleware=middleware, checkpointer=saver)
+    await graph.ainvoke({"messages": [("user", "hi")]}, CONFIG, control=Stop())
+    assert model.seen[1][-1].text == "The tool failed: 401 Unauthorized"
+    [question] = await aopen_interrupts(graph, CONFIG)
+    assert question.value == "Sure?"
 
 
 def test_the_logging_guide_has_every_line():

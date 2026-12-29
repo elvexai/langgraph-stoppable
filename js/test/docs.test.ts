@@ -15,6 +15,7 @@ import * as background from "./examples/background-tasks.js";
 import * as customGraph from "./examples/custom-graph.js";
 import { invoiceTool } from "./examples/emails.js";
 import * as queueing from "./examples/queueing.js";
+import * as repair from "./examples/repair.js";
 import * as shutdown from "./examples/shutdown.js";
 import * as subagents from "./examples/subagents.js";
 import * as tokens from "./examples/tokens.js";
@@ -579,4 +580,30 @@ describe("subagents", () => {
     await graph.invoke({ messages: [new HumanMessage("again")] }, { ...CONFIG, control: new Stop() } as object);
     expect(small.seen[1]?.map((m) => m.type)).toEqual(["human", "ai", "tool", "human"]);
   });
+});
+
+test.each([
+  ["an agent", repair.build],
+  ["a graph", (model: Scripted, _: StructuredToolInterface[], saver: MemorySaver) => repair.buildGraph(model, saver)],
+])("repairs a thread with %s", async (_, build) => {
+  const slow = tool(() => new Promise<string>((done) => setTimeout(done, 200, "found")), {
+    name: "slow",
+    description: "Look something up.",
+    schema: z.object({}),
+  });
+  const checkpointer = new MemorySaver();
+  const model = new Scripted({ turns: [ai("", tc("slow")), ai("fine"), ai("fine")] });
+  const plain = createAgent({ model, tools: [slow], checkpointer });
+  const cancel = new AbortController();
+  const run = plain.invoke(say(), { ...CONFIG, signal: cancel.signal });
+  setTimeout(() => cancel.abort(), 50);
+  await expect(run).rejects.toThrow();
+  await plain.invoke(say("hello?"), CONFIG);
+  expect(problem(model.seen.at(-1) ?? [])).toBeDefined();
+
+  await (build(model, [slow], checkpointer) as unknown as Runs).invoke(say("again"), CONFIG);
+  expect(problem(model.seen.at(-1) ?? [])).toBeUndefined();
+  const messages = await read(plain);
+  expect(problem(messages)).toBeUndefined();
+  expect(messages[2]?.text).toBe("Stopped before it finished. It may or may not have taken effect.");
 });

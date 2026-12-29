@@ -48,7 +48,7 @@ If you built your graph with <Api name="StateGraph" />, use [these functions](gu
 
 ## Add it to an app that you already have
 
-Add the middleware, and pass a new <Api name="Stop" /> as `control` to each run. There's nothing to migrate. Old threads that no longer work because a run was cancelled in the middle of a tool call are repaired with the next message.
+Add the middleware, and pass a new <Api name="Stop" /> as `control` to each run. There's nothing to migrate. Old threads that no longer work, because a run broke off in the middle of a tool call, are [repaired](guides/repair.mdx) with the next message.
 
 ## Next
 

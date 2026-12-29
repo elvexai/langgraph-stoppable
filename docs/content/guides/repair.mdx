@@ -1,0 +1,83 @@
+---
+title: Repair a broken thread
+description: Fix a LangGraph thread that fails with "tool_use ids were found without tool_result blocks" or INVALID_CHAT_HISTORY.
+---
+
+A thread is broken if a tool call in it has no result. The provider then refuses **every** new message in that thread, whatever the user writes. This package can add the missing results, also in threads that are already broken.
+
+:::note[Do you already stop runs with this package?]
+
+Then you don't need to add anything. <Api name="StoppableMiddleware" />, <Api name="deepagents_middleware" /> and <Api name="reply" /> already repair threads. A stop itself doesn't break a thread, but a crash or a cancelled run does.
+
+:::
+
+The repair is also useful **by itself**, so you can use it even if you never stop a run. The rest of this page is about that.
+
+## Is this your problem?
+
+You get one of these errors, or a similar one from another provider:
+
+| From | The error |
+|---|---|
+| Anthropic | `tool_use` ids were found without `tool_result` blocks immediately after |
+| OpenAI | An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id' |
+| OpenAI, Responses API | No tool output found for function call |
+| Gemini | Please ensure that the number of function response parts is equal to the number of function call parts of the function call turn |
+
+<Py>LangGraph's older `create_react_agent` says it before it even asks the provider: "Found AIMessages with tool_calls that do not have a corresponding ToolMessage", with the code `INVALID_CHAT_HISTORY`. It takes no middleware, so move to <Api name="create_agent" /> first.</Py>
+
+## Why it happens
+
+LangGraph saves the model's reply, with its tool calls, before the tools run. If the run ends before they are done, the calls stay in the thread without a result. That happens when:
+
+- The run is cancelled, for example because the user closed the page
+- The server dies or restarts
+- The user writes something new while a tool waits for [approval](human-in-the-loop.mdx)
+- <Py>A tool raises an error. An agent from <Api name="create_agent" /> doesn't catch it, so it ends the run</Py><Ts>A tool throws an error, and you changed how the agent handles them. Normally, <Api name="create_agent" /> gives the error to the model, and the thread stays fine</Ts>
+
+## Repair the threads of an agent
+
+Add this middleware, with the same checkpointer as the agent:
+
+<Example python="repair.py" typescript="repair.ts" name="agent" />
+
+Each new message now first repairs its thread. The repaired thread is saved, and threads without a problem don't change. There's nothing to run for your old threads.
+
+<Py>[`RepairMiddleware`](../reference/python.md#repairmiddleware) does nothing else: it doesn't change how your agent runs, and you don't need a <Api name="Stop" />.</Py><Ts>TypeScript has no middleware that only repairs, so this is the one that can also [stop runs](../getting-started.mdx). Without a <Api name="Stop" /> as `control`, nothing stops them. [Put it last](agents.mdx#put-it-last) if you have other middleware.</Ts> For deepagents, use <Api name="deepagents_middleware" />.
+
+## Repair the threads of a custom graph
+
+If your graph calls the model with <Api name="reply" />, [as in this example](custom-graphs.mdx), it already repairs its threads. Otherwise, add a node that does it before the model is called:
+
+<Example python="repair.py" typescript="repair.ts" name="node" />
+
+<Py>In a sync graph, use [`repair`](../reference/python.md#repair).</Py>
+
+## What the model reads
+
+| The tool | Its result after the repair |
+|---|---|
+| Had finished, while another one beside it hadn't | Its real result, if you passed the checkpointer |
+| Hadn't finished | "Stopped before it finished. It may or may not have taken effect." |
+| Was waiting for approval | "Not finished: it was waiting for the user's approval, and the conversation went on without it." |
+
+So the model knows that something is missing, and can check or ask the user. No tool runs again because of a repair.
+
+If the repair can't be sure that a tool had finished or only waited, the model reads that it may or may not have taken effect. [Limitations](../limitations.mdx#what-to-know-before-you-ship) lists when that happens.<Py> With `RepairMiddleware`, it's always so for tools that call `interrupt()` themselves. Use <Api name="StoppableMiddleware" /> if you have such tools, because it keeps track of who only waited.</Py>
+
+## What a repair doesn't do
+
+- **It doesn't bring back text that was never saved**, such as half a reply. To keep that, [stop the run](../getting-started.mdx) and don't cancel it.
+- **It doesn't continue the old run.** See [After a crash](production.mdx#after-a-crash) for that.
+
+<Py>
+
+- **It doesn't catch errors.** If a tool raises one, your app still gets it, and the model never reads what went wrong.
+
+If the model should read the error and go on, add a middleware that catches it:
+
+<Example python="repair.py" name="errors" />
+
+Put it before ours in the list: `middleware=[return_errors, RepairMiddleware(saver)]`. You still need the repair for runs that are cancelled or die. For a sync agent, write the same function without `async` and `await`.
+
+</Py>

@@ -17,6 +17,7 @@
         "guides/subagents",
         "guides/custom-graphs",
         "guides/production",
+        "guides/repair",
         "guides/logging"
       ]
     },
