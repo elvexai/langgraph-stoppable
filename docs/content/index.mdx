@@ -82,7 +82,7 @@ for await (const [token] of ending) process.stdout.write(token.text);
 
 Because the next message then goes wrong:
 
-- A tool call can be left without a result. Every provider then refuses the conversation.
+- A tool call can be left without a result. Every provider then refuses the conversation, [until it's repaired](guides/repair.mdx).
 - The words people saw on the screen were never saved, so the model doesn't know that it said them.
 - If two of three parallel tools had finished, LangGraph throws their results away. The model isn't told what they did, so it may do it again.
 

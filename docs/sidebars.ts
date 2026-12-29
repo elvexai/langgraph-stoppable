@@ -9,7 +9,7 @@ const sidebars: SidebarsConfig = {
       type: "category",
       label: "Guides",
       collapsible: false,
-      items: ["guides/stopping", "guides/queueing", "guides/background-tasks", "guides/persistence", "guides/human-in-the-loop", "guides/agents", "guides/subagents", "guides/custom-graphs", "guides/production", "guides/logging"],
+      items: ["guides/stopping", "guides/queueing", "guides/background-tasks", "guides/persistence", "guides/human-in-the-loop", "guides/agents", "guides/subagents", "guides/custom-graphs", "guides/production", "guides/repair", "guides/logging"],
     },
     "limitations",
   ],

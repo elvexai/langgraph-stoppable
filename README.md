@@ -38,6 +38,7 @@ These are pictures of [the demo](demo/README.md), with a fake model and scripted
 ## What you get
 
 - The text people saw stays in the conversation. Finished tools keep their results, and the model is told about the others.
+- It [repairs threads](https://elvexai.github.io/langgraph-stoppable/guides/repair) that no longer work because a tool call has no result.
 - It works with LangChain agents, deepagents and [custom graphs](https://elvexai.github.io/langgraph-stoppable/guides/custom-graphs).
 - [Approvals](https://elvexai.github.io/langgraph-stoppable/guides/human-in-the-loop) go to the interrupt they were meant for, also after a stop.
 - A stop goes through your checkpointer, so it [works on more than one server](https://elvexai.github.io/langgraph-stoppable/guides/persistence) without Redis.

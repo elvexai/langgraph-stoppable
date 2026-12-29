@@ -1,0 +1,172 @@
+---
+title: Repair a broken thread
+description: Fix a LangGraph thread that fails with "tool_use ids were found without tool_result blocks" or INVALID_CHAT_HISTORY.
+---
+
+A thread is broken if a tool call in it has no result. The provider then refuses **every** new message in that thread, whatever the user writes. This package adds the missing results, also in threads that are already broken.
+
+## Is this your problem?
+
+You get one of these errors, or a similar one from another provider:
+
+| From | The error |
+|---|---|
+| Anthropic | `tool_use` ids were found without `tool_result` blocks immediately after |
+| OpenAI | An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id' |
+| OpenAI, Responses API | No tool output found for function call |
+| Gemini | Please ensure that the number of function response parts is equal to the number of function call parts of the function call turn |
+
+<Py>LangGraph's older `create_react_agent` says it before it even asks the provider: "Found AIMessages with tool_calls that do not have a corresponding ToolMessage", with the code `INVALID_CHAT_HISTORY`. It takes no middleware, so move to [`create_agent`](https://reference.langchain.com/python/langchain/agents/factory/create_agent) first.</Py>
+
+## Why it happens
+
+LangGraph saves the model's reply, with its tool calls, before the tools run. If the run ends before they are done, the calls stay in the thread without a result. That happens when:
+
+- The run is cancelled, for example because the user closed the page
+- The server dies or restarts
+- The user writes something new while a tool waits for [approval](human-in-the-loop.mdx)
+- <Py>A tool raises an error. An agent from [`create_agent`](https://reference.langchain.com/python/langchain/agents/factory/create_agent) doesn't catch it, so it ends the run</Py><Ts>A tool throws an error, and you changed how the agent handles them. Normally, [`createAgent`](https://reference.langchain.com/javascript/langchain/index/createAgent) gives the error to the model, and the thread stays fine</Ts>
+
+## Repair the threads of an agent
+
+Add this middleware, with the same checkpointer as the agent:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langchain.agents import create_agent
+
+from langgraph_stoppable.middleware import RepairMiddleware
+
+agent = create_agent(
+    model,
+    tools,
+    middleware=[RepairMiddleware(saver)],
+    checkpointer=saver,
+)
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { createAgent } from "langchain";
+import { stoppableMiddleware } from "langgraph-stoppable/middleware";
+
+const agent = createAgent({
+  model,
+  tools,
+  middleware: [stoppableMiddleware({ checkpointer })],
+  checkpointer,
+});
+```
+
+</TabItem>
+</Tabs>
+
+Each new message now first repairs its thread. The repaired thread is saved, and threads without a problem don't change. There's nothing to run for your old threads.
+
+<Py>[`RepairMiddleware`](../reference/python.md#repairmiddleware) only repairs. If you also want to stop runs, use [`StoppableMiddleware`](../reference/python.md#stoppablemiddleware) instead, which does both.</Py><Ts>[`stoppableMiddleware`](../reference/typescript/middleware.md#stoppablemiddleware) can also [stop runs](../getting-started.mdx). If you only want repairs, leave out `control` when you run the agent. [Put it last](agents.mdx#put-it-last) if you have other middleware.</Ts> For deepagents, use <Py>[`deepagents_middleware`](../reference/python.md#deepagents_middleware)</Py><Ts>[`deepagentsMiddleware`](../reference/typescript/middleware.md#deepagentsmiddleware)</Ts>.
+
+## Repair the threads of a custom graph
+
+If your graph calls the model with <Py>[`areply`](../reference/python.md#areply)</Py><Ts>[`reply`](../reference/typescript/index.md#reply)</Ts>, [as in this example](custom-graphs.mdx), it already repairs its threads. Otherwise, add a node that does it before the model is called:
+
+<Tabs groupId="lang">
+<TabItem value="python" label="Python">
+
+```python
+from langchain_core.messages import BaseMessage, RemoveMessage
+from langgraph.constants import START
+from langgraph.graph import MessagesState
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
+
+from langgraph_stoppable import arepair
+
+async def repair_thread(state: MessagesState) -> dict[str, list[BaseMessage]]:
+    repaired = await arepair(state["messages"], saver=saver)
+    if repaired is None:  # nothing was missing
+        return {}
+    return {"messages": [RemoveMessage(REMOVE_ALL_MESSAGES), *repaired]}
+
+graph.add_node("repair_thread", repair_thread)
+graph.add_edge(START, "repair_thread")
+graph.add_edge("repair_thread", "llm")  # your own node that calls the model
+```
+
+</TabItem>
+<TabItem value="typescript" label="TypeScript">
+
+```ts
+import { RemoveMessage } from "@langchain/core/messages";
+import { END, MessagesAnnotation, REMOVE_ALL_MESSAGES, START, StateGraph } from "@langchain/langgraph";
+import { repair } from "langgraph-stoppable";
+
+type State = typeof MessagesAnnotation.State;
+
+const repairThread = async (state: State) => {
+  const repaired = await repair(state.messages, { checkpointer });
+  if (!repaired) return {}; // nothing was missing
+  return { messages: [new RemoveMessage({ id: REMOVE_ALL_MESSAGES }), ...repaired] };
+};
+
+const graph = new StateGraph(MessagesAnnotation)
+  .addNode("repairThread", repairThread)
+  .addNode("llm", llm) // your own node that calls the model
+  .addEdge(START, "repairThread")
+  .addEdge("repairThread", "llm")
+  .addEdge("llm", END)
+  .compile({ checkpointer });
+```
+
+</TabItem>
+</Tabs>
+
+<Py>In a sync graph, use [`repair`](../reference/python.md#repair).</Py>
+
+## What the model reads
+
+| The tool | Its result after the repair |
+|---|---|
+| Had finished, while another one beside it hadn't | Its real result, if you passed the checkpointer |
+| Hadn't finished | "Stopped before it finished. It may or may not have taken effect." |
+| Was waiting for approval | "Not finished: it was waiting for the user's approval, and the conversation went on without it." |
+
+So the model knows that something is missing, and can check or ask the user. No tool runs again because of a repair.
+
+## What a repair doesn't do
+
+- **It doesn't bring back text that was never saved**, such as half a reply. To keep that, [stop the run](../getting-started.mdx) and don't cancel it.
+- **It doesn't continue the old run.** See [After a crash](production.mdx#after-a-crash) for that.
+
+<Py>
+
+- **It doesn't catch errors.** If a tool raises one, your app still gets it, and the model never reads what went wrong.
+
+If the model should read the error and go on, add a middleware that catches it:
+
+```python
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from langchain.agents.middleware import ToolCallRequest, wrap_tool_call
+from langchain_core.messages import ToolMessage
+from langgraph.errors import GraphBubbleUp
+from langgraph.types import Command
+
+@wrap_tool_call
+async def return_errors(
+    request: ToolCallRequest, handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]]
+) -> ToolMessage | Command[Any]:
+    try:
+        return await handler(request)
+    except GraphBubbleUp:  # interrupt() needs to get through
+        raise
+    except Exception as error:
+        return ToolMessage(f"The tool failed: {error}", tool_call_id=request.tool_call["id"], status="error")
+```
+
+Put it before ours in the list: `middleware=[return_errors, RepairMiddleware(saver)]`. You still need the repair for runs that are cancelled or die. For a sync agent, write the same function without `async` and `await`.
+
+</Py>

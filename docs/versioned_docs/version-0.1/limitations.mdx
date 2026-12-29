@@ -5,12 +5,18 @@ title: Limitations
 ## What to know before you ship
 
 - **Nobody can know whether a tool worked** if it had sent its request and was stopped before the response came. The model is told exactly that. It can check, or ask the user.
-- **Only a stop is a stop.** After a crash, a cancelled run or a failing tool, the next message still works, because the conversation is repaired first. But text that wasn't saved yet is lost, and so is what a subgraph did in that turn. So [don't cancel a run to stop it](index.mdx#why-not-just-cancel).
+- **Only a stop is a stop.** After a crash, a cancelled run or a failing tool, the next message still works, because the conversation is [repaired](guides/repair.mdx) first. But text that wasn't saved yet is lost, and so is what a subgraph did in that turn. So [don't cancel a run to stop it](index.mdx#why-not-just-cancel).
 - **An approval can reach the wrong tool** if several tools ask the user inside a node that you wrote yourself, and this package can't see it. See [what is safe and what isn't](guides/custom-graphs.mdx#tools-inside-a-node-that-you-wrote).
 - **The main agent doesn't know what a stopped subagent did.** With deepagents, files that the subagent wrote [can be gone](guides/subagents.mdx#things-to-watch-out-for).
 - **Nobody says how many tokens a stopped reply used.** Most providers only tell at the end. You can [guess it](guides/production.mdx#count-tokens-and-costs).
 - **Sometimes a tool that only waited for approval counts as unsure.** The user wrote something else, and the model reads that the tool may or may not have taken effect. That happens if the user had already answered an earlier question of the tool, if a tool beside it crashed, and if a subagent was the one that asked. It also happens in a custom graph, unless [each call has a task of its own](guides/custom-graphs.mdx#one-task-for-each-call).<Py> And for tools that run without `StoppableMiddleware`, `tool_call` or `atool_call`, because LangGraph for Python doesn't always save that somebody approved them. The same goes for `HumanInTheLoopMiddleware(interrupt_mode="per_call")`, which asks before our middleware sees the tool call.</Py>
 - **Sometimes a finished tool counts as unsure.** If it changed the state of the graph with a <Py>[`Command`](https://reference.langchain.com/python/langgraph/types/Command)</Py><Ts>[`Command`](https://reference.langchain.com/javascript/langchain-langgraph/index/Command)</Ts>, and the user wrote something while another tool was waiting for a decision, LangGraph drops that change. So the model reads that the tool may or may not have taken effect.
+
+<Ts>
+
+- **There's no middleware that only repairs**, as in Python. [`stoppableMiddleware`](./reference/typescript/middleware.md#stoppablemiddleware) [does it too](guides/repair.mdx).
+
+</Ts>
 
 ## What takes longer to stop
 
