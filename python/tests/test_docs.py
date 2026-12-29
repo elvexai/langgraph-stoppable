@@ -24,7 +24,7 @@ from langgraph.types import interrupt
 from fakes import Scripted, ai, problem, tc
 from helpers import CONFIG, until
 from langgraph_stoppable import Stop, ThreadBusy, aopen_interrupts, aresume, astop, current_stop, mark_of, stopped
-from langgraph_stoppable.middleware import StoppableMiddleware, deepagents_middleware
+from langgraph_stoppable.middleware import RepairMiddleware, StoppableMiddleware, deepagents_middleware
 from test_providers import CASES, Server
 
 sys.path.append(str(Path(__file__).parent.parent.parent / "docs"))
@@ -738,6 +738,23 @@ async def test_the_error_of_a_tool_still_reaches_the_app():
     graph = repair.build(Scripted(turns=[ai("", tc("broken"))], seen=[]), [broken], InMemorySaver())
     with pytest.raises(RuntimeError, match="401"):
         await graph.ainvoke({"messages": [("user", "hi")]}, CONFIG)
+
+
+@pytest.mark.parametrize("middleware, mark", [(RepairMiddleware, "unfinished"), (StoppableMiddleware, "waiting")])
+async def test_who_knows_that_a_tool_only_waited(middleware, mark):
+    """The guide on repairs says so."""
+
+    @tool
+    async def ask() -> str:
+        """Ask."""
+        return interrupt("Sure?")
+
+    saver = InMemorySaver()
+    model = Scripted(turns=[ai("", tc("ask")), ai("fine")], seen=[])
+    graph = create_agent(model, [ask], middleware=[middleware(saver)], checkpointer=saver)
+    await graph.ainvoke({"messages": [("user", "hi")]}, CONFIG)
+    await graph.ainvoke({"messages": [("user", "something else")]}, CONFIG)
+    assert mark_of(model.seen[-1][2]) == mark
 
 
 async def test_gives_errors_to_the_model():

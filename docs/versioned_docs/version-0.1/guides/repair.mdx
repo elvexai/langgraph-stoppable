@@ -3,7 +3,15 @@ title: Repair a broken thread
 description: Fix a LangGraph thread that fails with "tool_use ids were found without tool_result blocks" or INVALID_CHAT_HISTORY.
 ---
 
-A thread is broken if a tool call in it has no result. The provider then refuses **every** new message in that thread, whatever the user writes. This package adds the missing results, also in threads that are already broken.
+A thread is broken if a tool call in it has no result. The provider then refuses **every** new message in that thread, whatever the user writes. This package can add the missing results, also in threads that are already broken.
+
+:::note[Do you already stop runs with this package?]
+
+Then you don't need to add anything. <Py>[`StoppableMiddleware`](../reference/python.md#stoppablemiddleware)</Py><Ts>[`stoppableMiddleware`](../reference/typescript/middleware.md#stoppablemiddleware)</Ts>, <Py>[`deepagents_middleware`](../reference/python.md#deepagents_middleware)</Py><Ts>[`deepagentsMiddleware`](../reference/typescript/middleware.md#deepagentsmiddleware)</Ts> and <Py>[`areply`](../reference/python.md#areply)</Py><Ts>[`reply`](../reference/typescript/index.md#reply)</Ts> already repair threads. A stop itself doesn't break a thread, but a crash or a cancelled run does.
+
+:::
+
+The repair is also useful **by itself**, so you can use it even if you never stop a run. The rest of this page is about that.
 
 ## Is this your problem?
 
@@ -67,7 +75,7 @@ const agent = createAgent({
 
 Each new message now first repairs its thread. The repaired thread is saved, and threads without a problem don't change. There's nothing to run for your old threads.
 
-<Py>[`RepairMiddleware`](../reference/python.md#repairmiddleware) only repairs. If you also want to stop runs, use [`StoppableMiddleware`](../reference/python.md#stoppablemiddleware) instead, which does both.</Py><Ts>[`stoppableMiddleware`](../reference/typescript/middleware.md#stoppablemiddleware) can also [stop runs](../getting-started.mdx). If you only want repairs, leave out `control` when you run the agent. [Put it last](agents.mdx#put-it-last) if you have other middleware.</Ts> For deepagents, use <Py>[`deepagents_middleware`](../reference/python.md#deepagents_middleware)</Py><Ts>[`deepagentsMiddleware`](../reference/typescript/middleware.md#deepagentsmiddleware)</Ts>.
+<Py>[`RepairMiddleware`](../reference/python.md#repairmiddleware) does nothing else: it doesn't change how your agent runs, and you don't need a [`Stop`](../reference/python.md#stop).</Py><Ts>TypeScript has no middleware that only repairs, so this is the one that can also [stop runs](../getting-started.mdx). Without a [`Stop`](../reference/typescript/index.md#stop-1) as `control`, nothing stops them. [Put it last](agents.mdx#put-it-last) if you have other middleware.</Ts> For deepagents, use <Py>[`deepagents_middleware`](../reference/python.md#deepagents_middleware)</Py><Ts>[`deepagentsMiddleware`](../reference/typescript/middleware.md#deepagentsmiddleware)</Ts>.
 
 ## Repair the threads of a custom graph
 
@@ -134,6 +142,8 @@ const graph = new StateGraph(MessagesAnnotation)
 | Was waiting for approval | "Not finished: it was waiting for the user's approval, and the conversation went on without it." |
 
 So the model knows that something is missing, and can check or ask the user. No tool runs again because of a repair.
+
+If the repair can't be sure that a tool had finished or only waited, the model reads that it may or may not have taken effect. [Limitations](../limitations.mdx#what-to-know-before-you-ship) lists when that happens.<Py> With `RepairMiddleware`, it's always so for tools that call `interrupt()` themselves. Use [`StoppableMiddleware`](../reference/python.md#stoppablemiddleware) if you have such tools, because it keeps track of who only waited.</Py>
 
 ## What a repair doesn't do
 
